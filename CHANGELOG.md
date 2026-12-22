@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- Scope OAuth registration, access tokens and refresh to the named connection.
+  Add `Mautic::requestOn()` for requests that select a connection explicitly.
+- Publish and run the additive token scoping migration on upgrade. Associate
+  legacy records only after confirming their origin. Reauthorize connections
+  with unknown token provenance. Basic Authentication requires no token table.
+- OAuth callbacks initiated before the upgrade require a fresh registration
+  attempt. Applications extending the factory should review the scoped
+  `callConnection()` and `renew()` methods.
+
 ## 5.0.0 - 2026-11-25
 
 ### Breaking change

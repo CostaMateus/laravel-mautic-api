@@ -14,6 +14,9 @@ return [
     */
     "default" => "main",
 
+    // Use a shared atomic cache store when multiple hosts use the same token table.
+    "token_lock_store" => "file",
+
     /*
     |--------------------------------------------------------------------------
     | Auth Type

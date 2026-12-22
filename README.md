@@ -11,6 +11,7 @@ Laravel, PHP and Mautic SDK requirements remain the same as version 4.
 PHP 8.2–8.5 are covered by the compatibility matrix, subject to Laravel's own PHP requirements.
 PHP 8.6 checks are experimental until Laravel officially lists support for it.
 See [CHANGELOG.md](CHANGELOG.md) for the compatibility investigation, upgrade notes and validation limits.
+See the [technical roadmap](docs/roadmap/technical-roadmap.md) for planned package changes and acceptance criteria.
 
 ## Upgrading from 4.x to 5.x
 
@@ -113,19 +114,44 @@ the browser must retain its session cookie across the redirect. BasicAuth does n
 http://your-app.com/mautic/application/register
 ```
 
+To register a named OAuth connection, open
+`/mautic/application/register?connection=your_connection`. Use the callback URL
+registered for that connection. The browser session binds the callback to the
+connection that started registration.
+
+### Upgrading OAuth token storage
+
+Publish and run the new token scoping migration before starting the updated OAuth
+consumers. Pause older workers during the transition. Existing rows are
+preserved, and rows without a verified connection require a new browser
+authorization. When you can independently confirm the origin of a specific
+legacy row, associate it using your application's administrative console:
+
+```php
+app(\CostaMateus\Mautic\Factories\MauticFactory::class)
+    ->associateLegacyToken($verifiedTokenId, 'your_connection');
+```
+
+For workers on multiple hosts sharing the token table, set
+`mautic.token_lock_store` to the same shared cache store with atomic locks.
+The default `file` store coordinates workers using the same local cache path.
 
 # Usage
 Add Mautic Facade in your controller.
 ```php
 use CostaMateus\Mautic\Facades\Mautic;
 ```
+
+`Mautic::request()` uses the configured default connection. To select a
+connection for just one request, use `Mautic::requestOn('your_connection', 'GET', 'contacts')`.
+
 #### Send a request to mautic ( Example )
 Create a new contact in mautic.
 ```php
 $params = array(
-    'firstname' => 'Prince',
-    'lastname'  => 'Ali Khan',
-    'email'     => 'princealikhan08@gmail.com'
+    'firstname' => 'Mateus',
+    'lastname'  => 'Costa',
+    'email'     => 'mateus@costamateus.com.br'
 );
 
 Mautic::request('POST','contacts/new',$params);
