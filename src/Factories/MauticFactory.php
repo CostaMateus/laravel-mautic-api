@@ -173,13 +173,13 @@ class MauticFactory
      */
     protected function getConfig( array $config )
     {
-        $keys = ["clientKey", "clientSecret"];
+        $keys = [ "clientKey", "clientSecret" ];
 
         foreach ( $keys as $key )
             if ( ! array_key_exists( $key, $config ) )
                 throw new InvalidArgumentException( "The Mautic client requires configuration." );
 
-        return Arr::only( $config, ["version", "baseUrl", "clientKey", "clientSecret", "callback"] );
+        return Arr::only( $config, [ "version", "baseUrl", "clientKey", "clientSecret", "callback" ] );
     }
 
     /**

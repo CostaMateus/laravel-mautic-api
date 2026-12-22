@@ -1,0 +1,11 @@
+{
+    "include": [
+        "src/",
+        "tests/"
+    ],
+    "exclude": [
+        "vendor/",
+        "node_modules/",
+        ".git/"
+    ]
+}
