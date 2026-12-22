@@ -10,7 +10,7 @@ return new class extends Migration {
         Schema::table('mautic_consumer', static function (Blueprint $table): void {
             $table->string('connection', 191)->nullable();
             $table->string('connection_identity', 64)->nullable();
-            $table->index(['connection', 'connection_identity', 'id'], 'mautic_consumer_connection_idx');
+            $table->index([ 'connection', 'connection_identity', 'id' ], 'mautic_consumer_connection_idx');
         });
     }
 
@@ -18,7 +18,7 @@ return new class extends Migration {
     {
         Schema::table('mautic_consumer', static function (Blueprint $table): void {
             $table->dropIndex('mautic_consumer_connection_idx');
-            $table->dropColumn(['connection', 'connection_identity']);
+            $table->dropColumn([ 'connection', 'connection_identity' ]);
         });
     }
 };

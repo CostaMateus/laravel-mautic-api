@@ -60,7 +60,7 @@ class Mautic extends AbstractManager
     public function requestOn(string $connection, ?string $method = null, ?string $endpoints = null, ?array $body = null)
     {
         $config = $this->getConnectionConfig($connection);
-        if ($config['version'] === 'BasicAuth') {
+        if ($config[ 'version' ] === 'BasicAuth') {
             return $this->factory->callConnection($config, $method, $endpoints, $body, null);
         }
 
@@ -82,12 +82,12 @@ class Mautic extends AbstractManager
     public function getConnectionConfig(?string $name = null): array
     {
         $name ??= $this->getDefaultConnection();
-        $config = $this->config->get('mautic.connections', [])[$name] ?? null;
+        $config = $this->config->get('mautic.connections', [])[ $name ] ?? null;
         if ($name === '' || !is_array($config)) {
             throw new InvalidArgumentException('The named Mautic connection is not configured.');
         }
 
-        return ['name' => $name] + $config;
+        return [ 'name' => $name ] + $config;
     }
 
     /**

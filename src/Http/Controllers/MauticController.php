@@ -15,21 +15,21 @@ class MauticController extends Controller
     public function initiateApplication(Request $request): Response
     {
         $query = $request->query();
-        $connection = $query['connection'] ?? null;
+        $connection = $query[ 'connection' ] ?? null;
         if ($connection !== null && (!is_string($connection) || $connection === '')) {
             return new Response('Invalid Mautic connection.', 400);
         }
         $factory = Mautic::getFactory();
 
         try {
-            if (isset($query['state']) || isset($query['code']) || isset($query['error'])) {
+            if (isset($query[ 'state' ]) || isset($query[ 'code' ]) || isset($query[ 'error' ])) {
                 $factory->completeAuthorization($query, $connection);
 
                 return new Response('<h1>Mautic App Successfully Registered</h1>');
             }
 
             $config = Mautic::getConnectionConfig($connection);
-            if ($config['version'] === 'BasicAuth') {
+            if ($config[ 'version' ] === 'BasicAuth') {
                 return new Response('Basic Authentication does not require registration.');
             }
             $consumer = $factory->latestToken($config);

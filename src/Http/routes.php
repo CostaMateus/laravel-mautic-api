@@ -9,4 +9,4 @@ use CostaMateus\Mautic\Http\Controllers\MauticController;
 |--------------------------------------------------------------------------
 */
 
-Route::get( "application/register", [MauticController::class, "initiateApplication"] );
+Route::get( "application/register", [ MauticController::class, "initiateApplication" ] );
