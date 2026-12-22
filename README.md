@@ -493,6 +493,14 @@ for all customizable parameters.
 
 ## Development
 
+BracketSmith formats spacing in PHP arrays under `src/` and `tests/`.
+
+- `composer format` applies the configured array formatting.
+- `composer format:preview` lists files that would change without writing files or failing on formatting differences.
+- `composer format:check` validates spacing without writing files. CI requires it to pass. Run `composer format` to fix any reported differences.
+
+Apply this formatting to new PHP code. If Laravel Pint is introduced, review its array spacing rules for conflicts before enabling it.
+
 ```sh
 composer update --no-plugins
 composer test

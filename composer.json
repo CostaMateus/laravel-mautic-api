@@ -28,6 +28,12 @@
         }
     },
     "scripts": {
-        "test": "@php tests/compatibility.php"
+        "test": "@php tests/compatibility.php",
+        "format": "@php vendor/bin/bracketsmith",
+        "format:preview": "@php vendor/bin/bracketsmith --dry-run --verbose",
+        "format:check": "@php vendor/bin/bracketsmith --check"
+    },
+    "require-dev": {
+        "costamateus/bracketsmith": "^0.4.0"
     }
 }
