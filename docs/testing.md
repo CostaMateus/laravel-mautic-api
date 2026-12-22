@@ -1,0 +1,15 @@
+# Testing and compatibility
+
+Install dependencies with Composer and run the regression suite.
+
+```sh
+composer install
+composer validate --strict
+composer test
+```
+
+The [compatibility script](../tests/compatibility.php) uses SQLite and an HTTP server on loopback. Enable cURL, mbstring, and PDO SQLite for local runs. The suite checks provider bindings and routing, request and return contracts, Basic Authentication without a token table, and OAuth authorization and refresh. The unreleased connection changes add checks for alternating named connections, legacy data, and migration rollback.
+
+The [workflow](../.github/workflows/php.yml) pairs PHP 8.2–8.5 with supported Laravel 12 and 13 versions. Laravel 13 requires PHP 8.3 or newer within this matrix. PHP 8.6 jobs are experimental. Run Composer Audit against the resolved dependencies in CI. [Laravel support policy](https://laravel.com/docs/13.x/releases#support-policy)
+
+The local suite uses controlled HTTP fixtures. Before documenting Mautic server compatibility, record the server versions, authentication flows, and endpoints exercised against a test instance. Verify shared locking across hosts separately when they share a token table. [Mautic authentication](https://devdocs.mautic.org/en/7.3/rest_api/authentication.html)
