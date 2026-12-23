@@ -137,10 +137,30 @@ use CostaMateus\Mautic\MauticServiceProvider;
 use CostaMateus\Mautic\Models\MauticConsumer;
 
 error_reporting(E_ALL);
-set_error_handler(static function ($severity, $message, $file, $line) {
-    if (error_reporting() & $severity) {
-        throw new ErrorException($message, 0, $severity, $file, $line);
+
+// Keep the experimental PHP 8.6 / Laravel 12 run functional while reporting
+// the known upstream container deprecation. Do not ignore other diagnostics.
+$containerFile = $loader->findFile(\Illuminate\Container\Container::class);
+$containerFile = $containerFile === false ? false : realpath($containerFile);
+$upstreamDeprecations = 0;
+set_error_handler(static function ($severity, $message, $file, $line) use ($containerFile, &$upstreamDeprecations) {
+    if (!(error_reporting() & $severity)) {
+        return true;
     }
+
+    if ($severity === E_DEPRECATED
+        && PHP_VERSION_ID >= 80600 && PHP_VERSION_ID < 80700
+        && str_starts_with(Application::VERSION, '12.')
+        && $containerFile !== false && realpath($file) === $containerFile
+        && $message === 'Function spl_object_hash() is deprecated since 8.6, consider using spl_object_id() instead') {
+        if (++$upstreamDeprecations === 1) {
+            fwrite(STDERR, 'Known upstream deprecation: '.$message.' in '.$file.':'.$line.PHP_EOL);
+        }
+
+        return true;
+    }
+
+    throw new ErrorException($message, 0, $severity, $file, $line);
 });
 
 function check($condition, string $message): void
@@ -191,6 +211,17 @@ try {
     $app->boot();
 
     $tests = [];
+    $tests[ 'unexpected warnings and package deprecations still fail' ] = static function () {
+        foreach ([ E_USER_WARNING, E_USER_DEPRECATED ] as $severity) {
+            try {
+                trigger_error('compatibility policy regression fixture', $severity);
+            } catch (ErrorException $error) {
+                check($error->getSeverity() === $severity, 'Diagnostic severity changed');
+                continue;
+            }
+            throw new RuntimeException('Unexpected diagnostic did not fail');
+        }
+    };
     $tests[ 'provider boots without application facade aliases and merges defaults' ] = static function () use ($app) {
         $app->register(MauticServiceProvider::class);
         check(config('mautic.default') === 'main', 'Missing package configuration defaults');
@@ -1293,6 +1324,7 @@ try {
     }
     echo implode(PHP_EOL, $results).PHP_EOL;
     echo count($tests).' checks, '.$failures.' failures; PHP '.PHP_VERSION.'; Laravel '.Application::VERSION.PHP_EOL;
+    echo 'Known upstream deprecations: '.$upstreamDeprecations.PHP_EOL;
 } finally {
     (new Filesystem())->deleteDirectory($cachePath);
     if (session_status() === PHP_SESSION_ACTIVE) {
