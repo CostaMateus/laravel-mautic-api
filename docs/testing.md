@@ -22,3 +22,4 @@ cache, configuration cache, route cache, and both. Verify that
 middleware after each rebuild. A successful cache build alone does not
 verify the route's access controls. Test with the application's actual
 authentication, sessions, and authorization policy.
+Client Credentials coverage checks grant selection, per-connection token reuse, deterministic expiry, credential changes, and sanitized endpoint failures. The loopback fixture also verifies Basic Authentication remains independent and that Client Credentials works without an OAuth table or a usable database connection.

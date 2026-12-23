@@ -102,10 +102,102 @@ MAUTIC_PASSWORD="password"
 ```
 
 ## Authorization
-This Library only supports `OAuth2` and `BasicAuth` Authentication.
+The package supports Basic Authentication and the OAuth2 Authorization Code and Client Credentials grants.
 For OAuth2 you need to create a `OAuth2` client in order to use the api.
 For BasicAuth, set `"default" => "basic"` in `config/mautic.php`; no OAuth registration or token table is needed.
 The existing `MAUTIC_AUTH_VERSION` setting does not select the default connection.
+
+### OAuth2 Client Credentials
+
+Use Client Credentials for server-to-server jobs, Artisan commands, and workers.
+In Mautic, enable the API and create dedicated OAuth2 API credentials with an
+administrator account that can enable this grant. Verify the effective role
+and permissions of the client on that Mautic instance. Treat the credentials
+as service credentials. The integration was tested against an official Mautic 7.3
+development snapshot. [Mautic authentication](https://devdocs.mautic.org/en/7.3/rest_api/authentication.html)
+
+| Authentication | Typical use | Setup and storage |
+| --- | --- | --- |
+| Basic Authentication | An existing integration using a Mautic username and password | Enable Basic Authentication in Mautic. No OAuth storage. |
+| OAuth2 Authorization Code | An integration that needs interactive authorization | Register the callback, complete browser authorization, and migrate the OAuth token table. |
+| OAuth2 Client Credentials | Background and service-to-service integrations | Enable the grant on the Mautic client. Tokens live in the factory's process memory. No callback, browser, session, refresh token, or token table. |
+
+The published `config/mautic.php` provides a `service` example. Set
+`MAUTIC_SERVICE_BASE_URL`, `MAUTIC_SERVICE_PUBLIC_KEY`, and
+`MAUTIC_SERVICE_SECRET_KEY` in the application environment. For configurations
+published by an earlier version, add the connection yourself.
+
+```php
+// Add to the connections array in config/mautic.php.
+'service' => [
+    'version' => 'OAuth2',
+    'grant_type' => 'client_credentials',
+    'baseUrl' => env('MAUTIC_SERVICE_BASE_URL'),
+    'clientKey' => env('MAUTIC_SERVICE_PUBLIC_KEY'),
+    'clientSecret' => env('MAUTIC_SERVICE_SECRET_KEY'),
+],
+```
+
+Keep the existing `main` connection for Authorization Code. Its `grant_type`
+defaults to `authorization_code` when omitted. Add another service entry with
+distinct environment settings to connect to a second instance. Each connection
+chooses its grant independently. With just one service connection, set
+`'default' => 'service'` in the package configuration. Use HTTPS for the
+Mautic URL and rebuild the Laravel configuration cache after changing
+credentials. Restart long-running workers so they load the updated config.
+
+```php
+use CostaMateus\Mautic\Facades\Mautic;
+
+$contacts = Mautic::requestOn('service', 'GET', 'contacts');
+$defaultContacts = Mautic::request('GET', 'contacts');
+```
+
+For example, register an Artisan command in `routes/console.php`. Inside a job's
+`handle()` method, use the same facade call so the worker obtains its own token.
+
+```php
+use CostaMateus\Mautic\Facades\Mautic;
+use Illuminate\Support\Facades\Artisan;
+
+Artisan::command('mautic:contacts-count', function (): int {
+    $result = Mautic::requestOn('service', 'GET', 'contacts');
+    if (!is_array($result)) {
+        return 1;
+    }
+
+    $this->info((string) ($result['total'] ?? count($result['contacts'] ?? [])));
+
+    return 0;
+});
+```
+
+Client Credentials requires HTTPS by default for token issuance and API
+requests. Certificate verification stays enabled. Both requests refuse
+redirects, including redirects to another HTTPS origin. Use a trusted local
+certificate for development when possible.
+
+For a development or test connection that must use HTTP, set
+`'allow_insecure_http' => true` on that connection and use a literal loopback
+base URL such as `http://127.0.0.1:8080` or `http://[::1]:8080`. Requests to
+these HTTP endpoints bypass configured proxies. Plain HTTP exposes
+credentials and tokens to local interception and does not satisfy OAuth's
+TLS requirements. This exception is disabled by default, applies only to the
+configured connection, and is independent of Laravel's environment name.
+Basic Authentication and Authorization Code retain their existing transport
+behavior.
+
+Tokens are reused in the same factory instance until shortly before expiry.
+The next request obtains a new token using Client Credentials. Independent
+processes issue their own tokens. A changed URL, client ID, or secret replaces
+the cached entry when the configuration is used again. Token acquisition
+errors raise a sanitized `MauticException`. API requests preserve the integer
+HTTP client-error result. A 401 discards the rejected token for the next
+invocation. A 403 preserves the cached token. Requests are never replayed
+automatically. The browser registration route is unnecessary for these
+connections. Use `request()` or `requestOn()` for them. The legacy
+`connection()` and factory `make()` APIs are for existing authentication flows.
+
 
 ## Registering Application
 For OAuth2, visit this URL once in a browser to authorize the application. The OAuth handshake uses a native PHP session;
