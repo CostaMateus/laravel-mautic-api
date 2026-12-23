@@ -12,11 +12,14 @@ Improve multi-instance support by ensuring that each configured Mautic connectio
 
 ## 2. HTTP transport
 
+The [advanced HTTP client](../advanced-http.md) is implemented locally and
+unreleased. File transfers and public request simulation remain planned.
+
 The replaceable PSR-7 transport and its Guzzle adapter are implemented locally
 and remain unreleased. They preserve the existing API and OAuth profiles.
 See the [transport architecture](../architecture/overview.md#http-transport).
 
-Expose a replaceable transport with explicit query, form, JSON, and multipart options, configurable timeouts, and bounded streaming downloads. Define ZIP handling, redirect policy, and retry behavior. Verify requests and failure modes with a local server or an injected test transport. Limit automatic retries to operations with safe replay semantics.
+Next, add multipart uploads and bounded streaming downloads, including ZIP handling. Public request simulation remains a separate delivery.
 
 ## 3. Laravel integrations
 

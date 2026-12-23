@@ -9,13 +9,18 @@ The service provider registers the facade, connection manager, factory, and OAut
 | Implemented locally, unreleased | Explicit Client Credentials connections acquire and reuse bearer tokens in memory, using the same API transport hook. |
 | Implemented locally, unreleased | Typed Contacts and Emails share existing authentication and HTTP transport while retaining actual response status. |
 | Implemented locally, unreleased | A replaceable PSR-7 transport handles package-owned API calls and OAuth token exchanges. |
-| Planned | Advanced HTTP operations and optional Laravel integrations. See the [roadmap](../roadmap/technical-roadmap.md). |
+| Implemented locally, unreleased | Advanced HTTP with generic responses, bounded transfers and opt-in retries for GET and HEAD. |
+| Planned | Multipart, file downloads, public request simulation and optional Laravel integrations. See the [roadmap](../roadmap/technical-roadmap.md). |
 
 The connection identity combines the configured name, base URL, and OAuth client identifier. The native PHP session binds authorization to that identity. When the route uses Laravel session middleware, the callback also checks the initiating Laravel session and user. The application is responsible for authorizing the registration route. See [administrative setup](../../README.md#protect-the-oauth-registration-route). Token refresh rechecks storage after acquiring a connection-specific lock. Workers on different hosts sharing a token table need the same shared atomic lock store. [Laravel atomic locks](https://laravel.com/docs/12.x/cache#atomic-locks)
 
 Client Credentials token acquisition and expiry are handled separately from API transport and from the Authorization Code token table. Each factory owns its in-memory entries. A factory subclass can supply a provider configured with another Guzzle client and can intercept API requests through the existing `callConnection()` hook.
 
 ## HTTP transport
+
+The [advanced HTTP client](../advanced-http.md) uses the same factory authentication
+flow and a bounded transport. It applies the retry policy above physical
+dispatch, with token acquisition and renewal outside the retry loop.
 
 `HttpTransportInterface::send(RequestInterface $request, TransportOptions $options): ResponseInterface`
 operates on PSR-7 messages. The default `GuzzleTransport` accepts an optional

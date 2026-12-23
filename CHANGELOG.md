@@ -12,6 +12,8 @@
 
 ### Added
 
+- Add an immutable advanced HTTP client with generic responses, bounded transfers, and opt-in retries for GET and HEAD.
+
 - Add a replaceable PSR-7 HTTP transport with a Guzzle adapter for package-owned API calls and OAuth token exchanges.
 
 - Add typed Contacts and Emails resources, connection selection via `on()`, and structured responses and exceptions.
