@@ -141,15 +141,19 @@ error_reporting(E_ALL);
 // Keep the experimental PHP 8.6 / Laravel 12 run functional while reporting
 // known upstream diagnostics. Do not ignore other diagnostics.
 $knownUpstreamDiagnostics = [
-    \Illuminate\Container\Container::class => [ E_DEPRECATED, 'Function spl_object_hash() is deprecated since 8.6, consider using spl_object_id() instead' ],
-    \Illuminate\Support\Str::class => [ E_DEPRECATED, 'Function mb_split() is deprecated since 8.6, because the underlying library is no longer maintained' ],
-    \Illuminate\Session\ArraySessionHandler::class => [ E_WARNING, 'Class Illuminate\\Session\\ArraySessionHandler implementing SessionHandlerInterface is missing the create_sid() method which will be required in PHP 9.0' ],
+    \Illuminate\Container\Container::class => [ [ E_DEPRECATED, 'Function spl_object_hash() is deprecated since 8.6, consider using spl_object_id() instead' ] ],
+    \Illuminate\Support\Str::class => [ [ E_DEPRECATED, 'Function mb_split() is deprecated since 8.6, because the underlying library is no longer maintained' ] ],
+    \Illuminate\Session\ArraySessionHandler::class => [
+        [ E_WARNING, 'Class Illuminate\\Session\\ArraySessionHandler implementing SessionHandlerInterface is missing the create_sid() method which will be required in PHP 9.0' ],
+        [ E_WARNING, 'Class Illuminate\\Session\\ArraySessionHandler implementing SessionHandlerInterface is missing the validateId() method which will be required in PHP 9.0' ],
+        [ E_WARNING, 'Class Illuminate\\Session\\ArraySessionHandler implementing SessionHandlerInterface is missing the updateTimestamp() method which will be required in PHP 9.0' ],
+    ],
 ];
 $knownDiagnosticsByFile = [];
-foreach ($knownUpstreamDiagnostics as $class => $diagnostic) {
+foreach ($knownUpstreamDiagnostics as $class => $diagnostics) {
     $file = $loader->findFile($class);
     if ($file !== false && ($path = realpath($file)) !== false) {
-        $knownDiagnosticsByFile[ $path ] = $diagnostic;
+        $knownDiagnosticsByFile[ $path ] = $diagnostics;
     }
 }
 $upstreamDiagnostics = [];
@@ -160,7 +164,7 @@ set_error_handler(static function ($severity, $message, $file, $line) use ($know
 
     if (PHP_VERSION_ID >= 80600 && PHP_VERSION_ID < 80700
         && str_starts_with(Application::VERSION, '12.')
-        && ($knownDiagnosticsByFile[ realpath($file) ] ?? null) === [ $severity, $message ]) {
+        && in_array([ $severity, $message ], $knownDiagnosticsByFile[ realpath($file) ] ?? [], true)) {
         $upstreamDiagnostics[ $message ] = ($upstreamDiagnostics[ $message ] ?? 0) + 1;
         if ($upstreamDiagnostics[ $message ] === 1) {
             fwrite(STDERR, 'Known upstream diagnostic (severity '.$severity.'): '.$message.' in '.$file.':'.$line.PHP_EOL);
