@@ -43,10 +43,21 @@ class MauticFactory
     /** @internal */
     public function requestWithClientCredentials(#[\SensitiveParameter] array $config, $method, $endpoint, $body)
     {
+        return $this->withClientCredentials($config, fn (#[\SensitiveParameter] $token) => $this->callConnection($config, $method, $endpoint, $body, $token));
+    }
+
+    /** @internal */
+    public function withClientCredentials(#[\SensitiveParameter] array $config, #[\SensitiveParameter] callable $operation)
+    {
         $tokens = $this->clientCredentials ??= $this->createClientCredentialsTokens();
         $token = $tokens->get($config);
         try {
-            $result = $this->callConnection($config, $method, $endpoint, $body, $token);
+            $result = $operation($token);
+        } catch (\CostaMateus\Mautic\Exceptions\ResponseSizeExceededException|\CostaMateus\Mautic\Exceptions\AuthenticationException $error) {
+            if ($error->getStatusCode() === 401) {
+                $tokens->forget($config[ 'name' ], $token);
+            }
+            throw $error;
         } catch (GuzzleException $e) {
             if (($config[ '_mautic_response' ] ?? null) === ResponseInterface::class) {
                 throw $e;
@@ -58,6 +69,17 @@ class MauticFactory
         }
 
         return $result;
+    }
+
+    /** @internal */
+    public function boundedTransport(): \CostaMateus\Mautic\Contracts\BoundedHttpTransportInterface
+    {
+        $transport = $this->transport();
+        if (!$transport instanceof \CostaMateus\Mautic\Contracts\BoundedHttpTransportInterface
+            || ($transport instanceof GuzzleTransport && !$transport->supportsBoundedResponses())) {
+            throw new InvalidArgumentException('The configured transport does not support bounded responses.');
+        }
+        return $transport;
     }
 
     /** @internal */

@@ -33,7 +33,7 @@ class Mautic extends AbstractManager
      *
      * @return void
      */
-    public function __construct( Repository $config, MauticFactory $factory )
+    public function __construct( Repository $config, MauticFactory $factory, private ?\CostaMateus\Mautic\Http\AdvancedHttp $advanced = null )
     {
         parent::__construct( $config );
 
@@ -69,13 +69,20 @@ class Mautic extends AbstractManager
         return $this->dispatchRequest($connection, $this->getConnectionConfig($connection), $method, $endpoints, $body);
     }
 
-    private function dispatchRequest(string $connection, #[\SensitiveParameter] array $config, ?string $method, ?string $endpoints, #[\SensitiveParameter] ?array $body)
+    private function dispatchRequest(string $connection, #[\SensitiveParameter] array $config, ?string $method, ?string $endpoints,
+        #[\SensitiveParameter] ?array $body, #[\SensitiveParameter] ?callable $operation = null)
     {
         if ($config[ 'version' ] === 'OAuth2' && MauticFactory::oauthGrant($config) === 'client_credentials') {
+            if ($operation !== null) {
+                return $this->factory->withClientCredentials($config, $operation);
+            }
             return $this->factory->requestWithClientCredentials($config, $method, $endpoints, $body);
         }
         $this->factory->forgetClientCredentials($connection);
         if ($config[ 'version' ] === 'BasicAuth') {
+            if ($operation !== null) {
+                return $operation(null);
+            }
             return $this->factory->callConnection($config, $method, $endpoints, $body, null);
         }
 
@@ -94,7 +101,51 @@ class Mautic extends AbstractManager
             throw new MauticException( "Mautic OAuth authorization did not return an access token." );
         }
 
-        return $this->factory->callConnection($config, $method, $endpoints, $body, $consumer->access_token);
+        return $operation === null
+            ? $this->factory->callConnection($config, $method, $endpoints, $body, $consumer->access_token)
+            : $operation($consumer->access_token);
+    }
+
+    public function http(): \CostaMateus\Mautic\Http\PendingRequest
+    {
+        return $this->httpFor($this->getDefaultConnection());
+    }
+
+    /** @internal */
+    public function httpFor(string $connection): \CostaMateus\Mautic\Http\PendingRequest
+    {
+        return new \CostaMateus\Mautic\Http\PendingRequest($connection, $this->advancedHttp(...));
+    }
+
+    private function advancedHttp(string $connection, string $method, #[\SensitiveParameter] string $endpoint,
+        #[\SensitiveParameter] string $path, #[\SensitiveParameter] array $headers, #[\SensitiveParameter] ?string $body,
+        #[\SensitiveParameter] array $options): \CostaMateus\Mautic\Http\MauticHttpResponse
+    {
+        try {
+            $config = $this->getConnectionConfig($connection);
+            $transport = $this->factory->boundedTransport();
+            $executor = $this->advanced ??= new \CostaMateus\Mautic\Http\AdvancedHttp();
+            $settings = $executor->settings($this->config->get('mautic.http', []), $config[ 'http' ] ?? [], $options, $method);
+            [ $url, $proxy ] = $executor->destination($config);
+            $request = new \GuzzleHttp\Psr7\Request($method, $url.'/api/'.$path, $headers, $body);
+        } catch (InvalidArgumentException) {
+            throw Errors\ConfigurationException::forOperation('Invalid advanced HTTP configuration or unsupported transport.', $connection, $endpoint, $method);
+        }
+        $config[ '_mautic_response' ] = ResponseInterface::class;
+        try {
+            $response = $this->dispatchRequest($connection, $config, $method, $endpoint, null,
+                static function (#[\SensitiveParameter] ?string $token) use ($executor, $transport, $request, $config, $settings, $proxy, $connection, $endpoint) {
+                    $authorization = $token === null
+                        ? 'Basic '.base64_encode($config[ 'username' ].':'.$config[ 'password' ])
+                        : 'Bearer '.$token;
+                    return $executor->send($transport, $request->withHeader('Authorization', $authorization), $settings, $proxy, $connection, $endpoint);
+                });
+        } catch (Errors\ConfigurationException|Errors\TransportException|Errors\ResponseSizeExceededException|Errors\AuthenticationException|Errors\AuthorizationException $error) {
+            throw $error;
+        } catch (MauticException|InvalidArgumentException) {
+            throw Errors\AuthenticationException::forOperation('Mautic authentication failed.', $connection, $endpoint, $method);
+        }
+        return $executor->response($response, $connection, $method, $endpoint, $settings[ 'max_response_bytes' ]);
     }
 
     public function on(string $connection): MauticConnection
