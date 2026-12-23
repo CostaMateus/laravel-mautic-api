@@ -139,11 +139,21 @@ use CostaMateus\Mautic\Models\MauticConsumer;
 error_reporting(E_ALL);
 
 // Keep the experimental PHP 8.6 / Laravel 12 run functional while reporting
-// the known upstream container deprecation. Do not ignore other diagnostics.
-$containerFile = $loader->findFile(\Illuminate\Container\Container::class);
-$containerFile = $containerFile === false ? false : realpath($containerFile);
-$upstreamDeprecations = 0;
-set_error_handler(static function ($severity, $message, $file, $line) use ($containerFile, &$upstreamDeprecations) {
+// known upstream deprecations. Do not ignore other diagnostics.
+$knownUpstreamDeprecations = [
+    \Illuminate\Container\Container::class => 'Function spl_object_hash() is deprecated since 8.6, consider using spl_object_id() instead',
+    \Illuminate\Support\Str::class => 'Function mb_split() is deprecated since 8.6, because the underlying library is no longer maintained',
+    \Illuminate\Session\ArraySessionHandler::class => 'Class Illuminate\\Session\\ArraySessionHandler implementing SessionHandlerInterface is missing the create_sid() method which will be required in PHP 9.0',
+];
+$knownDeprecationsByFile = [];
+foreach ($knownUpstreamDeprecations as $class => $message) {
+    $file = $loader->findFile($class);
+    if ($file !== false && ($path = realpath($file)) !== false) {
+        $knownDeprecationsByFile[ $path ] = $message;
+    }
+}
+$upstreamDeprecations = [];
+set_error_handler(static function ($severity, $message, $file, $line) use ($knownDeprecationsByFile, &$upstreamDeprecations) {
     if (!(error_reporting() & $severity)) {
         return true;
     }
@@ -151,9 +161,9 @@ set_error_handler(static function ($severity, $message, $file, $line) use ($cont
     if ($severity === E_DEPRECATED
         && PHP_VERSION_ID >= 80600 && PHP_VERSION_ID < 80700
         && str_starts_with(Application::VERSION, '12.')
-        && $containerFile !== false && realpath($file) === $containerFile
-        && $message === 'Function spl_object_hash() is deprecated since 8.6, consider using spl_object_id() instead') {
-        if (++$upstreamDeprecations === 1) {
+        && ($knownDeprecationsByFile[ realpath($file) ] ?? null) === $message) {
+        $upstreamDeprecations[ $message ] = ($upstreamDeprecations[ $message ] ?? 0) + 1;
+        if ($upstreamDeprecations[ $message ] === 1) {
             fwrite(STDERR, 'Known upstream deprecation: '.$message.' in '.$file.':'.$line.PHP_EOL);
         }
 
@@ -1324,7 +1334,10 @@ try {
     }
     echo implode(PHP_EOL, $results).PHP_EOL;
     echo count($tests).' checks, '.$failures.' failures; PHP '.PHP_VERSION.'; Laravel '.Application::VERSION.PHP_EOL;
-    echo 'Known upstream deprecations: '.$upstreamDeprecations.PHP_EOL;
+    echo 'Known upstream deprecations: '.array_sum($upstreamDeprecations).PHP_EOL;
+    foreach ($upstreamDeprecations as $message => $count) {
+        echo '  '.$count.' × '.$message.PHP_EOL;
+    }
 } finally {
     (new Filesystem())->deleteDirectory($cachePath);
     if (session_status() === PHP_SESSION_ACTIVE) {
