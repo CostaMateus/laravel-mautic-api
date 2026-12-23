@@ -139,32 +139,31 @@ use CostaMateus\Mautic\Models\MauticConsumer;
 error_reporting(E_ALL);
 
 // Keep the experimental PHP 8.6 / Laravel 12 run functional while reporting
-// known upstream deprecations. Do not ignore other diagnostics.
-$knownUpstreamDeprecations = [
-    \Illuminate\Container\Container::class => 'Function spl_object_hash() is deprecated since 8.6, consider using spl_object_id() instead',
-    \Illuminate\Support\Str::class => 'Function mb_split() is deprecated since 8.6, because the underlying library is no longer maintained',
-    \Illuminate\Session\ArraySessionHandler::class => 'Class Illuminate\\Session\\ArraySessionHandler implementing SessionHandlerInterface is missing the create_sid() method which will be required in PHP 9.0',
+// known upstream diagnostics. Do not ignore other diagnostics.
+$knownUpstreamDiagnostics = [
+    \Illuminate\Container\Container::class => [ E_DEPRECATED, 'Function spl_object_hash() is deprecated since 8.6, consider using spl_object_id() instead' ],
+    \Illuminate\Support\Str::class => [ E_DEPRECATED, 'Function mb_split() is deprecated since 8.6, because the underlying library is no longer maintained' ],
+    \Illuminate\Session\ArraySessionHandler::class => [ E_WARNING, 'Class Illuminate\\Session\\ArraySessionHandler implementing SessionHandlerInterface is missing the create_sid() method which will be required in PHP 9.0' ],
 ];
-$knownDeprecationsByFile = [];
-foreach ($knownUpstreamDeprecations as $class => $message) {
+$knownDiagnosticsByFile = [];
+foreach ($knownUpstreamDiagnostics as $class => $diagnostic) {
     $file = $loader->findFile($class);
     if ($file !== false && ($path = realpath($file)) !== false) {
-        $knownDeprecationsByFile[ $path ] = $message;
+        $knownDiagnosticsByFile[ $path ] = $diagnostic;
     }
 }
-$upstreamDeprecations = [];
-set_error_handler(static function ($severity, $message, $file, $line) use ($knownDeprecationsByFile, &$upstreamDeprecations) {
+$upstreamDiagnostics = [];
+set_error_handler(static function ($severity, $message, $file, $line) use ($knownDiagnosticsByFile, &$upstreamDiagnostics) {
     if (!(error_reporting() & $severity)) {
         return true;
     }
 
-    if ($severity === E_DEPRECATED
-        && PHP_VERSION_ID >= 80600 && PHP_VERSION_ID < 80700
+    if (PHP_VERSION_ID >= 80600 && PHP_VERSION_ID < 80700
         && str_starts_with(Application::VERSION, '12.')
-        && ($knownDeprecationsByFile[ realpath($file) ] ?? null) === $message) {
-        $upstreamDeprecations[ $message ] = ($upstreamDeprecations[ $message ] ?? 0) + 1;
-        if ($upstreamDeprecations[ $message ] === 1) {
-            fwrite(STDERR, 'Known upstream deprecation: '.$message.' in '.$file.':'.$line.PHP_EOL);
+        && ($knownDiagnosticsByFile[ realpath($file) ] ?? null) === [ $severity, $message ]) {
+        $upstreamDiagnostics[ $message ] = ($upstreamDiagnostics[ $message ] ?? 0) + 1;
+        if ($upstreamDiagnostics[ $message ] === 1) {
+            fwrite(STDERR, 'Known upstream diagnostic (severity '.$severity.'): '.$message.' in '.$file.':'.$line.PHP_EOL);
         }
 
         return true;
@@ -231,6 +230,15 @@ try {
             }
             throw new RuntimeException('Unexpected diagnostic did not fail');
         }
+    };
+    $tests[ 'unexpected native warnings still fail' ] = static function () use ($cachePath) {
+        try {
+            file_get_contents($cachePath.'/missing-policy-fixture');
+        } catch (ErrorException $error) {
+            check($error->getSeverity() === E_WARNING, 'Native warning severity changed');
+            return;
+        }
+        throw new RuntimeException('Unexpected native warning did not fail');
     };
     $tests[ 'provider boots without application facade aliases and merges defaults' ] = static function () use ($app) {
         $app->register(MauticServiceProvider::class);
@@ -1337,8 +1345,8 @@ try {
     }
     echo implode(PHP_EOL, $results).PHP_EOL;
     echo count($tests).' checks, '.$failures.' failures; PHP '.PHP_VERSION.'; Laravel '.Application::VERSION.PHP_EOL;
-    echo 'Known upstream deprecations: '.array_sum($upstreamDeprecations).PHP_EOL;
-    foreach ($upstreamDeprecations as $message => $count) {
+    echo 'Known upstream diagnostics: '.array_sum($upstreamDiagnostics).PHP_EOL;
+    foreach ($upstreamDiagnostics as $message => $count) {
         echo '  '.$count.' × '.$message.PHP_EOL;
     }
 } finally {
