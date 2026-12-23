@@ -2,14 +2,35 @@
 
 ## Unreleased
 
-- Scope OAuth registration, access tokens and refresh to the named connection.
-  Add `Mautic::requestOn()` for requests that select a connection explicitly.
-- Publish and run the additive token scoping migration on upgrade. Associate
-  legacy records only after confirming their origin. Reauthorize connections
-  with unknown token provenance. Basic Authentication requires no token table.
-- OAuth callbacks initiated before the upgrade require a fresh registration
-  attempt. Applications extending the factory should review the scoped
-  `callConnection()` and `renew()` methods.
+### Breaking Changes
+
+- Manager requests now use `MauticFactory::callConnection()` and OAuth renewal
+  uses `MauticFactory::renew()`. Existing overrides of `callMautic()` and
+  `refreshToken()` still apply to direct calls, but no longer intercept the
+  manager. See the [upgrade guide](README.md#upgrading-from-v5-to-the-upcoming-v6-unreleased)
+  for before-and-after examples.
+
+### Added
+
+- Add `Mautic::requestOn()` for requests that select a connection explicitly.
+
+### Fixed
+
+- Scope OAuth callbacks, tokens, and renewal to the connection that initiated
+  authorization. Skip package route registration when Laravel has cached routes.
+
+### Security
+
+- Bind pending OAuth state to the initiating Laravel session and user when
+  session middleware is present. The application must configure administrative
+  middleware for the registration route.
+
+### Upgrade
+
+- Publish and run the additive token scoping migration. Associate legacy
+  records only after confirming their origin. Reauthorize connections with
+  unknown token provenance and restart any in-progress registration.
+- Basic Authentication requires no token table.
 
 ## 5.0.0 - 2026-11-25
 
