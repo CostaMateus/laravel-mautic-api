@@ -3,6 +3,11 @@
 // One file doubles as a local HTTP server; no Mautic credentials or external calls.
 if (PHP_SAPI === 'cli-server') {
     header('Content-Type: application/json');
+    if (in_array($_SERVER[ 'REQUEST_URI' ], [ '/api/typed-fixture', '/api/contacts/777' ], true)) {
+        echo '{"contact":{"id":777}}';
+
+        return;
+    }
     if (preg_match('#^/service-[ab]/oauth/v2/token$#', $_SERVER[ 'REQUEST_URI' ])) {
         $id = $_POST[ 'client_id' ] ?? '';
         if ($_SERVER[ 'REQUEST_METHOD' ] !== 'POST'
@@ -675,6 +680,206 @@ try {
         }
     };
 
+
+    $tests[ 'typed resources preserve routes, status, normalization and connection context' ] = static function () use ($app) {
+        $factory = new class extends MauticFactory {
+            public array $calls = [];
+            public function callConnection(array $config, $method, $endpoint, $body, $token)
+            {
+                $this->calls[] = [ $config[ 'name' ], $method, $endpoint, $body ];
+                $path = explode('?', $endpoint)[ 0 ];
+                $resource = explode('/', $path)[ 0 ];
+                $entity = $resource === 'contacts' ? 'contact' : 'email';
+                $record = [ 'id' => 42, 'fields' => [ 'all' => [ 'email' => null, 'zero' => 0, 'published' => false ] ] ];
+                $data = match (true) {
+                    $path === $resource => [ 'total' => '3', $resource => [ 42 => $record ] ],
+                    str_ends_with($path, '/send') => [ 'success' => true ],
+                    default => [ $entity => $record ],
+                };
+                return new \GuzzleHttp\Psr7\Response($method === 'POST' && !str_ends_with($path, '/send') ? 201 : 200, [], json_encode($data));
+            }
+        };
+        $manager = new Mautic($app[ 'config' ], $factory);
+        config([ 'mautic.default' => 'basic', 'mautic.connections.other-basic' => config('mautic.connections.basic') ]);
+        try {
+            foreach ([ 'contacts', 'emails' ] as $resource) {
+                $bound = $manager->on('other-basic')->{$resource}();
+                $item = $bound->get(42);
+                $page = $bound->getList(search: 'name:A & B', start: 1, limit: 2, orderByDir: 'DESC', publishedOnly: false, minimal: false);
+                check($item->status() === 200 && $item->connection() === 'other-basic' && $item->resource() === $resource
+                    && $item->operation() === 'get' && $item->has('fields.all.email') && $item->data('fields.all.email', 'fallback') === null
+                    && $item->data('fields.all.zero') === 0 && $item->data('fields.all.published') === false, 'Individual response contract');
+                check($item->toArray() === $item->data() && json_decode($item->toJson(), true) === $item->data()
+                    && array_values($item->raw())[ 0 ] === $item->data(), 'Individual serialization or raw contract');
+                check($page->nextStart() === 2 && $page->count() === 1 && $page->total() === 3 && $page->limit() === 2
+                    && $page->first() === $page->last() && $page->first()[ 'id' ] === 42 && isset($page->raw()[ $resource ][ 42 ]), 'Collection contract');
+                $copy = $page->collect();
+                $copy->forget(0);
+                check(iterator_to_array($page) === $page->items() && $page->isNotEmpty() && count($page) === 1, 'Collection mutated original');
+                check($bound->create([ 'custom' => false ])->status() === 201, 'Creation did not preserve actual 201');
+                $bound->update(42, [ 'custom' => 0 ]);
+                $bound->replace(42, [ 'custom' => '' ]);
+                $bound->delete(42);
+                check(array_splice($factory->calls, 0) === [
+                    [ 'other-basic', 'GET', "$resource/42", null ],
+                    [ 'other-basic', 'GET', "$resource?search=name%3AA%20%26%20B&start=1&limit=2&orderByDir=desc&published=0&minimal=0", null ],
+                    [ 'other-basic', 'POST', "$resource/new", [ 'custom' => false ] ],
+                    [ 'other-basic', 'PATCH', "$resource/42/edit", [ 'custom' => 0 ] ],
+                    [ 'other-basic', 'PUT', "$resource/42/edit", [ 'custom' => '' ] ],
+                    [ 'other-basic', 'DELETE', "$resource/42/delete", null ],
+                ], 'Resource request methods, path or payload differ');
+            }
+            $manager->emails()->sendToContact(emailId: 42, contactId: 43, tokens: [ '{name}' => 'Fixture' ]);
+            check($factory->calls === [ [ 'basic', 'POST', 'emails/42/contact/43/send', [ 'tokens' => [ '{name}' => 'Fixture' ] ] ] ], 'Email send contract');
+            check($manager->getDefaultConnection() === 'basic', 'Named resource changed global default');
+        } finally {
+            $manager->setDefaultConnection('main');
+        }
+    };
+
+    $tests[ 'typed failures have safe context and send requires functional confirmation' ] = static function () use ($app) {
+        $factory = new class extends MauticFactory {
+            public mixed $response;
+            public int $calls = 0;
+            public function callConnection(array $config, $method, $endpoint, $body, $token)
+            {
+                $this->calls++;
+                if ($this->response instanceof Throwable) {
+                    throw $this->response;
+                }
+
+                return $this->response;
+            }
+        };
+        $manager = new Mautic($app[ 'config' ], $factory);
+        $cases = [
+            [ 400, '{"errors":[{"message":"fixture-private"}]}', 'ApiException' ],
+            [ 422, '{"errors":[]}', 'ValidationException' ],
+            [ 401, '{}', 'AuthenticationException' ],
+            [ 403, '{}', 'AuthorizationException' ],
+            [ 404, '{}', 'ResourceNotFoundException' ],
+            [ 429, '{}', 'RateLimitException' ],
+            [ 502, '{}', 'ServerException' ],
+            [ 307, '{}', 'ApiException' ],
+            [ 200, 'malformed', 'InvalidResponseException' ],
+            [ 200, '{"errors":[{"message":"fixture-private"}]}', 'ApiException' ],
+            [ 200, '{"success":false}', 'EmailSendException' ],
+            [ 200, '{"failed":["fixture-private"]}', 'EmailSendException' ],
+            [ 200, '{"success":"false"}', 'InvalidResponseException' ],
+        ];
+        foreach ($cases as [ $status, $payload, $class ]) {
+            $factory->response = new \GuzzleHttp\Psr7\Response($status, [ 'Retry-After' => '005' ], $payload);
+            try {
+                $manager->on('basic')->emails()->sendToContact(42, 43);
+                throw new RuntimeException("Failure accepted: $class");
+            } catch (\CostaMateus\Mautic\Exceptions\MauticException $e) {
+                check(get_class($e) === 'CostaMateus\\Mautic\\Exceptions\\'.$class && $e->getStatusCode() === $status
+                    && $e->getPrevious() === null && $e->getConnectionName() === 'basic' && $e->getOperation() === 'sendToContact'
+                    && !str_contains(json_encode([ $e->getMessage(), $e->getErrors() ]), 'fixture-private'), 'Wrong exception, context or disclosure');
+                if ($e instanceof \CostaMateus\Mautic\Exceptions\RateLimitException) {
+                    check($e->getRetryAfter() === 5, 'Retry-After lost');
+                }
+            }
+        }
+        foreach ([ 7 => 'TransportException', 28 => 'TimeoutException' ] as $errno => $class) {
+            $request = new \GuzzleHttp\Psr7\Request('POST', 'https://example.test', [ 'Authorization' => 'fixture-private' ]);
+            $factory->response = new \GuzzleHttp\Exception\ConnectException('fixture-private', $request, null, [ 'errno' => $errno ]);
+            try {
+                $manager->on('basic')->emails()->sendToContact(42, 43);
+                throw new RuntimeException('Expected transport failure');
+            } catch (\CostaMateus\Mautic\Exceptions\MauticException $e) {
+                check(get_class($e) === 'CostaMateus\\Mautic\\Exceptions\\'.$class && $e->getPrevious() === null, 'Unsafe transport exception');
+            }
+        }
+        check($factory->calls === count($cases) + 2, 'Failed email send was replayed');
+        try {
+            $manager->on('basic')->contacts()->getList(start: -1);
+            throw new RuntimeException('Invalid pagination accepted');
+        } catch (InvalidArgumentException) {
+            check($factory->calls === count($cases) + 2, 'Invalid pagination contacted Mautic');
+        }
+    };
+
+    $tests[ 'typed lists stop on empty pages and reject malformed records' ] = static function () use ($app) {
+        $factory = new class extends MauticFactory {
+            public string $json = '{"contacts":[],"total":"10"}';
+            public int $status = 200;
+            public function callConnection(array $config, $method, $endpoint, $body, $token)
+            {
+                return new \GuzzleHttp\Psr7\Response($this->status, [], $this->json);
+            }
+        };
+        $contacts = (new Mautic($app[ 'config' ], $factory))->on('basic')->contacts();
+        $empty = $contacts->getList(start: 2);
+        check($empty->total() === 10 && $empty->isEmpty() && $empty->limit() === null && $empty->nextStart() === null
+            && $empty->first() === null && $empty->last() === null, 'Empty page can trigger another pagination request');
+        foreach ([ '{"contacts":[[1]],"total":1}', '{"contacts":[],"total":2.5}', '{"contacts":[],"total":"-1"}' ] as $json) {
+            $factory->json = $json;
+            try {
+                $contacts->getList();
+                throw new RuntimeException('Malformed collection accepted');
+            } catch (\CostaMateus\Mautic\Exceptions\InvalidResponseException) {
+            }
+        }
+        $factory->status = 400;
+        $factory->json = '{"errors":[{"code":400,"type":null,"details":{"email":["fixture-private"]}}]}';
+        try {
+            $contacts->create([ 'email' => 'bad' ]);
+            throw new RuntimeException('Mautic form validation was accepted');
+        } catch (\CostaMateus\Mautic\Exceptions\ValidationException $e) {
+            check($e->getStatusCode() === 400 && !str_contains(json_encode($e->getErrors()), 'fixture-private'), 'Form errors leaked user data');
+        }
+    };
+
+    $tests[ 'typed requests retain real HTTP status and legacy transport remains compatible' ] = static function () use ($app) {
+        $manager = new Mautic($app[ 'config' ], new MauticFactory());
+        $legacy = $manager->requestOn('basic', 'GET', 'typed-fixture');
+        $typed = $manager->on('basic')->contacts()->get(777);
+        check($legacy[ 'contact' ][ 'id' ] === 777 && $typed->status() === 200 && $typed->data('id') === 777,
+            'Shared Basic transport lost status or changed legacy output');
+    };
+
+
+    $tests[ 'legacy factory overrides preserve arrays and status and typed calls require HTTP metadata' ] = static function () use ($app) {
+        $factory = new class extends MauticFactory {
+            public function callConnection(array $config, $method, $endpoint, $body, $token)
+            {
+                return $endpoint === 'limited' ? 429 : [ 'contact' => [ 'id' => 1 ] ];
+            }
+        };
+        $manager = new class($app[ 'config' ], $factory) extends Mautic {
+            public function getConnectionConfig(?string $name = null): array
+            {
+                $config = parent::getConnectionConfig($name);
+                unset($config[ 'name' ]);
+
+                return $config;
+            }
+        };
+        $previous = $manager->getDefaultConnection();
+        $manager->setDefaultConnection('basic');
+        try {
+            check($manager->request('GET', 'contacts/1') === [ 'contact' => [ 'id' => 1 ] ], 'Legacy array changed');
+            check($manager->requestOn('basic', 'GET', 'limited') === 429, 'Legacy integer changed');
+            try {
+                $manager->contacts()->get(1);
+                throw new RuntimeException('Typed request synthesized a successful response');
+            } catch (\CostaMateus\Mautic\Exceptions\InvalidResponseException $error) {
+                check($error->getStatusCode() === null && $error->getConnectionName() === 'basic'
+                    && $error->getOperation() === 'get', 'Missing typed transport diagnostic');
+            }
+            foreach ([ $manager->on('basic'), $manager->contacts(), $manager->emails() ] as $handle) {
+                check($handle->__debugInfo() === [ 'connection' => 'basic' ], 'Debug view exposes the transport or configuration');
+                try {
+                    serialize($handle);
+                    throw new RuntimeException('Runtime handle can be serialized');
+                } catch (LogicException) {
+                }
+            }
+        } finally {
+            $manager->setDefaultConnection($previous);
+        }
+    };
 
     $results = [];
     $failures = 0;

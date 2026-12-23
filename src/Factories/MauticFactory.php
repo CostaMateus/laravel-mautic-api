@@ -3,6 +3,7 @@
 namespace CostaMateus\Mautic\Factories;
 
 use GuzzleHttp\Client;
+use Psr\Http\Message\ResponseInterface;
 use Illuminate\Http\Request;
 use InvalidArgumentException;
 use Illuminate\Support\Facades\Cache;
@@ -36,10 +37,13 @@ class MauticFactory
         $token = $tokens->get($config);
         try {
             $result = $this->callConnection($config, $method, $endpoint, $body, $token);
-        } catch (GuzzleException) {
+        } catch (GuzzleException $e) {
+            if (($config[ '_mautic_response' ] ?? null) === ResponseInterface::class) {
+                throw $e;
+            }
             throw new MauticException('Mautic Client Credentials API request failed.');
         }
-        if ($result === 401) {
+        if ($result === 401 || ($result instanceof ResponseInterface && $result->getStatusCode() === 401)) {
             $tokens->forget($config[ 'name' ], $token);
         }
 
@@ -110,6 +114,11 @@ class MauticFactory
         }
         if (!empty($body)) {
             $options[ 'form_params' ] = $body;
+        }
+
+        if (($config[ '_mautic_response' ] ?? null) === ResponseInterface::class) {
+            return (new Client())->request($method, $url, $options + [ 'http_errors' => false, 'allow_redirects' => false,
+                'connect_timeout' => 5, 'timeout' => 10 ]);
         }
 
         try {
