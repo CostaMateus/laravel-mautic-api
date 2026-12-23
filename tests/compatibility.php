@@ -116,6 +116,28 @@ try {
         check($app->make(Mautic::class) === $app->make('mautic'), 'Manager class alias failed');
         check($app->make(MauticFactory::class) === $app->make('mautic.factory'), 'Factory class alias failed');
     };
+    $tests[ 'provider leaves route registration to the framework when routes are cached' ] = static function () use ($root, $app) {
+        $cachedApp = new Application($root);
+        $cachedApp->instance('config', new Repository());
+        $cachedApp->instance('files', new Filesystem());
+        $cache = $cachedApp->getCachedRoutesPath();
+        check(!is_file($cache), 'The fixture route cache already exists');
+        if (!is_dir(dirname($cache))) {
+            mkdir(dirname($cache), 0777, true);
+        }
+        file_put_contents($cache, '<?php');
+        try {
+            Facade::clearResolvedInstance('router');
+            Facade::setFacadeApplication($cachedApp);
+            $cachedApp->register(MauticServiceProvider::class);
+            check(count($cachedApp[ 'router' ]->getRoutes()) === 0, 'Provider registered routes before the framework loaded its cache');
+        } finally {
+            unlink($cache);
+            Application::setInstance($app);
+            Facade::clearResolvedInstance('router');
+            Facade::setFacadeApplication($app);
+        }
+    };
     $tests[ 'published migration runs without a global Schema alias' ] = static function () use ($root) {
         require_once $root.'/src/migrations/0000_00_00_000000_mautic_api_consumer_key.php';
         (new MauticApiConsumerKey())->up();
@@ -342,6 +364,42 @@ try {
         $oldUrl = config('mautic.connections.main.baseUrl');
         config([ 'mautic.connections.main.baseUrl' => $oldUrl.'/changed' ]);
         try {
+    $tests[ 'callback rejects a different Laravel session even with the native cookie' ] = static function () use ($app, $manager, $factory) {
+        $request = Request::create('/mautic/application/register');
+        $session = new \Illuminate\Session\Store('test', new \Illuminate\Session\ArraySessionHandler(120));
+        $request->setLaravelSession($session);
+        $owner = new \Illuminate\Foundation\Auth\User();
+        $owner->setRawAttributes([ 'id' => 1 ]);
+        $request->setUserResolver(static fn () => $owner);
+        $app->instance('request', $request);
+        try {
+            $url = $factory->beginAuthorization($manager->getConnectionConfig('main'));
+            parse_str(parse_url($url, PHP_URL_QUERY), $query);
+            $original = $session->getId();
+            $session->regenerate();
+            $count = MauticConsumer::count();
+            try {
+                $factory->completeAuthorization([ 'state' => $query[ 'state' ], 'code' => 'fixture' ]);
+                throw new RuntimeException('Callback accepted a different Laravel session');
+            } catch (\CostaMateus\Mautic\Exceptions\MauticException) {
+                check(MauticConsumer::count() === $count, 'Rejected callback persisted a token');
+            }
+            $session->setId($original);
+            $owner->setRawAttributes([ 'id' => 2 ]);
+            try {
+                $factory->completeAuthorization([ 'state' => $query[ 'state' ], 'code' => 'fixture' ]);
+                throw new RuntimeException('Callback accepted a different Laravel user');
+            } catch (\CostaMateus\Mautic\Exceptions\MauticException) {
+                check(MauticConsumer::count() === $count, 'Callback for the wrong user persisted a token');
+            }
+            $owner->setRawAttributes([ 'id' => 1 ]);
+            check($factory->completeAuthorization([ 'state' => $query[ 'state' ], 'code' => 'fixture' ]) instanceof MauticConsumer,
+                'The original Laravel session lost its authorization');
+        } finally {
+            $app->instance('request', Request::create('/'));
+        }
+    };
+
             $manager->request('GET', 'contacts');
         } catch (\CostaMateus\Mautic\Exceptions\MauticException) {
             check($legacy->fresh()->connection === null, 'An unverified token was reassigned');

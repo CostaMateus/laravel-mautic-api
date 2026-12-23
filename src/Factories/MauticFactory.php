@@ -3,6 +3,7 @@
 namespace CostaMateus\Mautic\Factories;
 
 use GuzzleHttp\Client;
+use Illuminate\Http\Request;
 use InvalidArgumentException;
 use Illuminate\Support\Facades\Cache;
 use GuzzleHttp\Exception\ClientException;
@@ -112,6 +113,7 @@ class MauticFactory
         $pending = array_filter($_SESSION[ 'mautic_authorization' ] ?? [], static fn (array $item) => $item[ 'expires' ] > time());
         $pending[ $config[ 'name' ] ] = [
             'state' => $state,
+            'browser' => $this->authorizationBrowser(),
             'scope' => $this->tokenScope($config),
             'callback' => $config[ 'callback' ],
             'expires' => time() + 600,
@@ -123,6 +125,7 @@ class MauticFactory
             'client_id' => $config[ 'clientKey' ],
             'redirect_uri' => $config[ 'callback' ],
             'state' => $state,
+            'browser' => $this->authorizationBrowser(),
             'response_type' => 'code',
         ], '', '&', PHP_QUERY_RFC3986);
     }
@@ -141,7 +144,8 @@ class MauticFactory
                 continue;
             }
             $name = (string) $name;
-            if ($expectedConnection !== null && $expectedConnection !== $name) {
+            if (($pending[ 'browser' ] ?? null) !== $this->authorizationBrowser()
+                || ($expectedConnection !== null && $expectedConnection !== $name)) {
                 break;
             }
 
@@ -228,6 +232,19 @@ class MauticFactory
     private function url(array $config, string $endpoint): string
     {
         return rtrim($config[ 'baseUrl' ], '/').'/'.$endpoint;
+    }
+
+    private function authorizationBrowser(): ?array
+    {
+        if (!app()->bound('request')) {
+            return null;
+        }
+        $request = app('request');
+        if (!$request instanceof Request || !$request->hasSession()) {
+            return null;
+        }
+
+        return [ $request->session()->getId(), $request->user()?->getAuthIdentifier() ];
     }
 
     private function startSession(): void

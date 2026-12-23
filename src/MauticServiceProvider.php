@@ -93,6 +93,10 @@ class MauticServiceProvider extends ServiceProvider
      */
     protected function registerRoutes( Application $app ) : void
     {
+        if ($app->routesAreCached()) {
+            return;
+        }
+
         $app[ "router" ]->group(
             [
                 "namespace" => "CostaMateus\Mautic\Http\Controllers",
