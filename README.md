@@ -401,6 +401,8 @@ back the schema or a backup. Reauthorize if a token is no longer valid or its
 origin cannot be verified. Basic Authentication works without the token table.
 
 # Usage
+
+See [Typed Contacts and Emails](docs/typed-resources.md) for the connection-bound resource API, responses, and exceptions.
 Add Mautic Facade in your controller.
 ```php
 use CostaMateus\Mautic\Facades\Mautic;
