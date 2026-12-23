@@ -146,7 +146,6 @@ $knownUpstreamDiagnostics = [
     \Illuminate\Session\ArraySessionHandler::class => [
         [ E_WARNING, 'Class Illuminate\\Session\\ArraySessionHandler implementing SessionHandlerInterface is missing the create_sid() method which will be required in PHP 9.0' ],
         [ E_WARNING, 'Class Illuminate\\Session\\ArraySessionHandler implementing SessionHandlerInterface is missing the validateId() method which will be required in PHP 9.0' ],
-        [ E_WARNING, 'Class Illuminate\\Session\\ArraySessionHandler implementing SessionHandlerInterface is missing the updateTimestamp() method which will be required in PHP 9.0' ],
     ],
 ];
 $knownDiagnosticsByFile = [];
