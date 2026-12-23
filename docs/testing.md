@@ -17,7 +17,8 @@ The [compatibility script](../tests/compatibility.php) uses SQLite and an HTTP s
 The [workflow](../.github/workflows/php.yml) pairs PHP 8.2–8.5 with supported Laravel 12 and 13 versions. Laravel 13 requires PHP 8.3 or newer within this matrix. PHP 8.6 jobs are experimental. The compatibility script reports known upstream PHP 8.6
 diagnostics emitted by Laravel 12 (native deprecations for container
 `spl_object_hash()` and string helpers `mb_split()`, and an `E_WARNING` for
-the array session handler's missing future PHP 9 `create_sid()` method)
+the array session handler's missing future PHP 9 methods `create_sid()`,
+`validateId()` and `updateTimestamp()`)
 without aborting the suite, and prints occurrence counts. Other reported
 warnings and deprecations still fail; exceptions are limited to the
 corresponding framework files, severities, exact messages and PHP/Laravel
