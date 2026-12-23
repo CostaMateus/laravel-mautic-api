@@ -2,21 +2,28 @@
 
 namespace CostaMateus\Mautic\Authentication;
 
-use GuzzleHttp\Client;
+use CostaMateus\Mautic\Contracts\HttpTransportInterface;
+use CostaMateus\Mautic\Http\Transport\GuzzleTransport;
+use CostaMateus\Mautic\Http\TransportOptions;
 use GuzzleHttp\ClientInterface;
 use InvalidArgumentException;
 use GuzzleHttp\Exception\GuzzleException;
+use GuzzleHttp\Psr7\Request;
 use CostaMateus\Mautic\Exceptions\MauticException;
 
 /** @internal */
 class ClientCredentialsTokens
 {
     private array $tokens = [];
+    private ?HttpTransportInterface $transport;
 
     public function __construct(
-        private readonly ClientInterface $http = new Client(),
+        private readonly ?ClientInterface $http = null,
         private readonly ?\Closure $clock = null,
-    ) {}
+        ?HttpTransportInterface $transport = null,
+    ) {
+        $this->transport = $transport;
+    }
 
     public function get(#[\SensitiveParameter] array $config): string
     {
@@ -36,14 +43,23 @@ class ClientCredentialsTokens
         unset($this->tokens[ $name ]);
 
         try {
-            $response = $this->http->request('POST', $baseUrl.'/oauth/v2/token', [
-                'form_params' => [
-                    'grant_type' => 'client_credentials',
-                    'client_id' => $config[ 'clientKey' ],
-                    'client_secret' => $config[ 'clientSecret' ],
-                ],
-                'http_errors' => false,
-            ] + $options);
+            $body = [
+                'grant_type' => 'client_credentials',
+                'client_id' => $config[ 'clientKey' ],
+                'client_secret' => $config[ 'clientSecret' ],
+            ];
+            $url = $baseUrl.'/oauth/v2/token';
+            // Preserve request() for explicitly injected clients with their own implementation.
+            if ($this->http !== null) {
+                $response = $this->http->request('POST', $url, [ 'form_params' => $body, 'http_errors' => false ] + $options);
+            } else {
+                $response = ($this->transport ??= new GuzzleTransport())->send(
+                    new Request('POST', $url, [ 'Content-Type' => 'application/x-www-form-urlencoded' ], http_build_query($body, '', '&')),
+                    new TransportOptions(connectTimeout: $options[ 'connect_timeout' ], timeout: $options[ 'timeout' ],
+                        allowRedirects: $options[ 'allow_redirects' ], httpErrors: false, verifyTls: $options[ 'verify' ],
+                        disableProxy: isset($options[ 'proxy' ])),
+                );
+            }
         } catch (GuzzleException) {
             throw new MauticException('Mautic Client Credentials token endpoint could not be reached.');
         }

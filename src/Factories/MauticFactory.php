@@ -2,7 +2,10 @@
 
 namespace CostaMateus\Mautic\Factories;
 
-use GuzzleHttp\Client;
+use GuzzleHttp\Psr7\Request as HttpRequest;
+use CostaMateus\Mautic\Contracts\HttpTransportInterface;
+use CostaMateus\Mautic\Http\Transport\GuzzleTransport;
+use CostaMateus\Mautic\Http\TransportOptions;
 use Psr\Http\Message\ResponseInterface;
 use Illuminate\Http\Request;
 use InvalidArgumentException;
@@ -18,6 +21,13 @@ use CostaMateus\Mautic\Authentication\ClientCredentialsTokens;
 class MauticFactory
 {
     private ?ClientCredentialsTokens $clientCredentials = null;
+
+    public function __construct(private ?HttpTransportInterface $transport = null) {}
+
+    private function transport(): HttpTransportInterface
+    {
+        return $this->transport ??= new GuzzleTransport();
+    }
 
     /** @internal */
     public static function oauthGrant(array $config): string
@@ -58,7 +68,7 @@ class MauticFactory
 
     protected function createClientCredentialsTokens(): ClientCredentialsTokens
     {
-        return new ClientCredentialsTokens();
+        return new ClientCredentialsTokens(transport: $this->transport());
     }
 
     public function getDefaultConnection()
@@ -104,27 +114,37 @@ class MauticFactory
         $authorization = $config[ 'version' ] === 'BasicAuth'
             ? 'Basic '.base64_encode($config[ 'username' ].':'.$config[ 'password' ])
             : 'Bearer '.$token;
-        $options = [ 'headers' => [ 'Authorization' => $authorization ] ];
-        if ($config[ 'version' ] === 'OAuth2' && self::oauthGrant($config) === 'client_credentials') {
+        $headers = [ 'Authorization' => $authorization ];
+        $clientCredentials = $config[ 'version' ] === 'OAuth2' && self::oauthGrant($config) === 'client_credentials';
+        if ($clientCredentials) {
             [ $baseUrl, $transport ] = ClientCredentialsTokens::transport($config);
             if (!str_starts_with($url, $baseUrl.'/api/')) {
                 throw new InvalidArgumentException('Mautic Client Credentials requests must use the configured API base URL.');
             }
-            $options += $transport;
         }
         if (!empty($body)) {
-            $options[ 'form_params' ] = $body;
+            $headers[ 'Content-Type' ] = 'application/x-www-form-urlencoded';
         }
 
-        if (($config[ '_mautic_response' ] ?? null) === ResponseInterface::class) {
-            return (new Client())->request($method, $url, $options + [ 'http_errors' => false, 'allow_redirects' => false,
-                'connect_timeout' => 5, 'timeout' => 10 ]);
+        $typed = ($config[ '_mautic_response' ] ?? null) === ResponseInterface::class;
+        $options = new TransportOptions(
+            connectTimeout: $transport[ 'connect_timeout' ] ?? ($typed ? 5 : null),
+            timeout: $transport[ 'timeout' ] ?? ($typed ? 10 : null),
+            allowRedirects: $transport[ 'allow_redirects' ] ?? ($typed ? false : null),
+            httpErrors: $typed ? false : null,
+            verifyTls: $transport[ 'verify' ] ?? null,
+            disableProxy: isset($transport[ 'proxy' ]),
+        );
+        $request = new HttpRequest($method === null ? null : strtoupper($method), $url, $headers,
+            empty($body) ? null : http_build_query($body, '', '&'));
+        if ($typed) {
+            return $this->transport()->send($request, $options);
         }
 
         try {
-            $response = (new Client())->request($method, $url, $options);
+            $response = $this->transport()->send($request, $options);
 
-            if (isset($transport) && $response->getStatusCode() >= 300) {
+            if ($clientCredentials && $response->getStatusCode() >= 300) {
                 return $response->getStatusCode();
             }
 
@@ -132,7 +152,7 @@ class MauticFactory
         } catch (ClientException $e) {
             return $e->getResponse()->getStatusCode();
         } catch (GuzzleException $e) {
-            if (isset($transport)) {
+            if ($clientCredentials) {
                 throw new MauticException('Mautic Client Credentials API request failed.');
             }
 
@@ -347,16 +367,16 @@ class MauticFactory
     private function exchangeToken(array $config, array $grant): MauticConsumer|array|null
     {
         try {
-            $response = (new Client())->post($this->url($config, 'oauth/v2/token'), [
-                'form_params' => $grant + [
-                    'client_id' => $config[ 'clientKey' ],
-                    'client_secret' => $config[ 'clientSecret' ],
-                    'redirect_uri' => $config[ 'callback' ],
-                ],
-                'allow_redirects' => false,
-                'connect_timeout' => 5,
-                'timeout' => 10,
-            ]);
+            $body = $grant + [
+                'client_id' => $config[ 'clientKey' ],
+                'client_secret' => $config[ 'clientSecret' ],
+                'redirect_uri' => $config[ 'callback' ],
+            ];
+            $response = $this->transport()->send(
+                new HttpRequest('POST', $this->url($config, 'oauth/v2/token'),
+                    [ 'Content-Type' => 'application/x-www-form-urlencoded' ], http_build_query($body, '', '&')),
+                new TransportOptions(connectTimeout: 5, timeout: 10, allowRedirects: false),
+            );
         } catch (ClientException $e) {
             $error = json_decode($e->getResponse()->getBody(), true);
 

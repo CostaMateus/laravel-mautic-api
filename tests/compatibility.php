@@ -472,6 +472,38 @@ try {
         throw new RuntimeException('Old or unverified token was sent to the reconfigured instance');
     };
 
+    $tests[ 'replacement transport receives Authorization Code renewal under the existing token scope' ] = static function () use ($app) {
+        $history = [];
+        $stack = \GuzzleHttp\HandlerStack::create(new \GuzzleHttp\Handler\MockHandler([
+            new \GuzzleHttp\Psr7\Response(200, [], '{"access_token":"replacement","refresh_token":"rotated","token_type":"Bearer","expires_in":3600}'),
+        ]));
+        $stack->push(\GuzzleHttp\Middleware::history($history));
+        $factory = new MauticFactory(new \CostaMateus\Mautic\Http\Transport\GuzzleTransport(new \GuzzleHttp\Client([ 'handler' => $stack ])));
+        $connection = config('mautic.connections.main');
+        config([ 'mautic.connections.transport_fixture' => $connection ]);
+        $token = MauticConsumer::create([
+            'access_token' => 'expired-fixture', 'refresh_token' => 'refresh-fixture', 'token_type' => 'bearer', 'expires' => time() - 10,
+        ]);
+        try {
+            check($factory->associateLegacyToken($token->id, 'transport_fixture'), 'Could not scope the fixture token');
+            $config = $app->make('mautic')->getConnectionConfig('transport_fixture');
+            $renewed = $factory->renew($config);
+            check($renewed instanceof MauticConsumer && $renewed->connection === 'transport_fixture'
+                && $renewed->refresh_token === 'rotated', 'Renewal lost its connection scope');
+            $factory->renew($config);
+            check(count($history) === 1, 'Renewal dispatched again for a valid token');
+            $request = $history[ 0 ][ 'request' ];
+            parse_str((string) $request->getBody(), $form);
+            check($request->getMethod() === 'POST' && str_ends_with($request->getUri()->getPath(), '/oauth/v2/token')
+                && $form[ 'grant_type' ] === 'refresh_token' && $form[ 'refresh_token' ] === 'refresh-fixture'
+                && $history[ 0 ][ 'options' ][ 'allow_redirects' ] === false, 'Authorization Code transport profile changed');
+        } finally {
+            MauticConsumer::where('connection', 'transport_fixture')->delete();
+            $token->delete();
+            config([ 'mautic.connections.transport_fixture' => null ]);
+        }
+    };
+
     $tests[ 'migration rollback retains token payloads' ] = static function () use ($root) {
         $migration = require $root.'/src/migrations/2026_12_22_000001_scope_mautic_consumer_tokens.php';
         $count = MauticConsumer::count();
@@ -878,6 +910,108 @@ try {
             }
         } finally {
             $manager->setDefaultConnection($previous);
+        }
+    };
+
+    $tests[ 'PSR transport preserves Guzzle middleware and omitted legacy options' ] = static function () {
+        $history = [];
+        $stack = \GuzzleHttp\HandlerStack::create(new \GuzzleHttp\Handler\MockHandler([
+            new \GuzzleHttp\Psr7\Response(302, [ 'Location' => '/next' ]),
+            new \GuzzleHttp\Psr7\Response(404),
+            new \GuzzleHttp\Psr7\Response(502, [ 'Retry-After' => '3' ]),
+        ]));
+        $stack->push(\GuzzleHttp\Middleware::history($history));
+        $transport = new \CostaMateus\Mautic\Http\Transport\GuzzleTransport(new \GuzzleHttp\Client([ 'handler' => $stack ]));
+        $request = new \GuzzleHttp\Psr7\Request('GET', 'https://example.test/api');
+        try {
+            $transport->send($request, new \CostaMateus\Mautic\Http\TransportOptions());
+            throw new RuntimeException('Legacy middleware did not throw for a client error');
+        } catch (\GuzzleHttp\Exception\ClientException $error) {
+            check($error->getResponse()->getStatusCode() === 404, 'Legacy client error status changed');
+        }
+        $response = $transport->send($request, new \CostaMateus\Mautic\Http\TransportOptions(
+            connectTimeout: 5, timeout: 10, allowRedirects: false, httpErrors: false, verifyTls: true, disableProxy: true,
+        ));
+        check($response->getStatusCode() === 502 && $response->getHeaderLine('Retry-After') === '3', 'PSR response metadata lost');
+        check(count($history) === 3 && $history[ 1 ][ 'request' ]->getUri()->getPath() === '/next', 'Legacy redirect behavior changed');
+        $legacy = $history[ 0 ][ 'options' ];
+        $typed = $history[ 2 ][ 'options' ];
+        check(!isset($legacy[ 'timeout' ]) && !isset($legacy[ 'connect_timeout' ]), 'Legacy timeout defaults changed');
+        check($typed[ 'timeout' ] === 10.0 && $typed[ 'connect_timeout' ] === 5.0 && $typed[ 'proxy' ] === ''
+            && $typed[ 'verify' ] === true && $typed[ 'allow_redirects' ] === false, 'Transport options did not reach the handler');
+
+        $statuses = [ 200, 204, 307, 400, 401, 403, 404, 422, 429, 500, 502, 503 ];
+        $responses = array_map(static fn (int $status) => new \GuzzleHttp\Psr7\Response(
+            $status, [ 'Retry-After' => '3' ], $status === 204 ? '' : '{invalid-json',
+        ), $statuses);
+        $failures = [
+            new \GuzzleHttp\Exception\ConnectException('connection fixture', $request, null, [ 'errno' => 7 ]),
+            new \GuzzleHttp\Exception\ConnectException('timeout fixture', $request, null, [ 'errno' => 28 ]),
+            new \GuzzleHttp\Exception\RequestException('TLS fixture', $request, null, null, [ 'errno' => 60 ]),
+        ];
+        $history = [];
+        $stack = \GuzzleHttp\HandlerStack::create(new \GuzzleHttp\Handler\MockHandler(array_merge($responses, $failures)));
+        $stack->push(\GuzzleHttp\Middleware::history($history));
+        $transport = new \CostaMateus\Mautic\Http\Transport\GuzzleTransport(new \GuzzleHttp\Client([ 'handler' => $stack ]));
+        $options = new \CostaMateus\Mautic\Http\TransportOptions(allowRedirects: false, httpErrors: false);
+        foreach ($responses as $expected) {
+            $actual = $transport->send($request, $options);
+            check($actual === $expected && $actual->getBody() === $expected->getBody(), 'Transport replaced the response or its stream');
+        }
+        foreach ($failures as $expected) {
+            try {
+                $transport->send($request, $options);
+                throw new RuntimeException('Transport suppressed a transfer exception');
+            } catch (\GuzzleHttp\Exception\TransferException $actual) {
+                check($actual === $expected, 'Transport altered the failure or its handler context');
+            }
+        }
+        check(count($history) === count($responses) + count($failures), 'Transport retried or unexpectedly redirected a call');
+    };
+
+    $tests[ 'application transport intercepts token issuance and standard API calls with separate profiles' ] = static function () use ($root, $app) {
+        $isolated = new Application($root);
+        $isolated->instance('config', new Repository());
+        $isolated->instance('files', new Filesystem());
+        $transport = new class implements \CostaMateus\Mautic\Contracts\HttpTransportInterface {
+            public array $calls = [];
+
+            public function send(\Psr\Http\Message\RequestInterface $request, \CostaMateus\Mautic\Http\TransportOptions $options): \Psr\Http\Message\ResponseInterface
+            {
+                $this->calls[] = [ $request, $options ];
+                $body = str_ends_with($request->getUri()->getPath(), '/token')
+                    ? '{"access_token":"fixture-bearer","token_type":"Bearer","expires_in":3600}'
+                    : '{"contact":{"id":1}}';
+
+                return new \GuzzleHttp\Psr7\Response(200, [], $body);
+            }
+        };
+        try {
+            $isolated->instance(\CostaMateus\Mautic\Contracts\HttpTransportInterface::class, $transport);
+            $isolated->register(MauticServiceProvider::class);
+            $isolated[ 'config' ]->set('mautic.connections.service', [
+                'version' => 'OAuth2', 'grant_type' => 'client_credentials', 'baseUrl' => 'https://example.test/mautic',
+                'clientKey' => 'id', 'clientSecret' => 'fixture-secret',
+            ]);
+            $manager = $isolated->make('mautic');
+            check($manager->on('service')->contacts()->get(1)->data('id') === 1, 'Typed operation missed the custom transport');
+            check($manager->requestOn('service', 'post', 'contacts/1?flag=1', [ 'a' => 'a b' ]) === [ 'contact' => [ 'id' => 1 ] ],
+                'Legacy operation missed the custom transport');
+            check(count($transport->calls) === 3, 'Expected one token exchange and two API calls');
+            [ [ $token, $tokenOptions ], [ $typed, $typedOptions ], [ $legacy, $legacyOptions ] ] = $transport->calls;
+            check($token->getUri()->getPath() === '/mautic/oauth/v2/token' && $token->getMethod() === 'POST'
+                && str_contains((string) $token->getBody(), 'grant_type=client_credentials') && !$token->hasHeader('Authorization'),
+                'Token exchange message changed');
+            check($typed->getUri()->getPath() === '/mautic/api/contacts/1' && $typed->getHeaderLine('Authorization') === 'Bearer fixture-bearer',
+                'Typed API message changed');
+            check($legacy->getMethod() === 'POST' && $legacy->getUri()->getQuery() === 'flag=1' && (string) $legacy->getBody() === 'a=a+b'
+                && $legacy->getHeaderLine('Content-Type') === 'application/x-www-form-urlencoded', 'Legacy form or query changed');
+            check($tokenOptions->httpErrors === false && $typedOptions->httpErrors === false && $legacyOptions->httpErrors === null
+                && $legacyOptions->allowRedirects === false && $legacyOptions->verifyTls === true, 'Client Credentials profiles were flattened');
+            check($app->make(\CostaMateus\Mautic\Contracts\HttpTransportInterface::class)
+                instanceof \CostaMateus\Mautic\Http\Transport\GuzzleTransport, 'Custom transport leaked into a different container');
+        } finally {
+            Application::setInstance($app);
         }
     };
 
