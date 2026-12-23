@@ -11,6 +11,7 @@ Laravel, PHP and Mautic SDK requirements remain the same as version 4.
 PHP 8.2–8.5 are covered by the compatibility matrix, subject to Laravel's own PHP requirements.
 PHP 8.6 checks are experimental until Laravel officially lists support for it.
 See [CHANGELOG.md](CHANGELOG.md) for the compatibility investigation, upgrade notes and validation limits.
+See the [technical roadmap](docs/roadmap/technical-roadmap.md) for planned package changes and acceptance criteria.
 
 ## Upgrading from 4.x to 5.x
 
@@ -110,22 +111,219 @@ The existing `MAUTIC_AUTH_VERSION` setting does not select the default connectio
 For OAuth2, visit this URL once in a browser to authorize the application. The OAuth handshake uses a native PHP session;
 the browser must retain its session cookie across the redirect. BasicAuth does not use this route.
 ```url
-http://your-app.com/mautic/application/register
+https://your-app.com/mautic/application/register
 ```
 
+To register a named OAuth connection, open
+`/mautic/application/register?connection=your_connection`. Use the callback URL
+registered for that connection. The browser session binds the callback to the
+connection that started registration.
+
+### Protect the OAuth registration route
+
+The package automatically registers one unnamed `GET|HEAD` route at
+`/mautic/application/register`. It has no package-level authentication or
+authorization middleware by default. Anyone who can reach an unprotected
+route can start registration and, if they can authorize the configured client
+at Mautic, affect which credentials the application uses for that connection.
+
+Apply the Laravel `web`, `auth`, and authorization middleware to both the
+initial request and the callback. They share the same route. The following
+method belongs in the consuming application's `AppServiceProvider`. The
+example reads the operator's email from deployment configuration.
+
+```php
+public function boot(): void
+{
+    \Illuminate\Support\Facades\Gate::define(
+        'manage-mautic',
+        static fn (\Illuminate\Contracts\Auth\Authenticatable $user): bool =>
+            $user->email === config('services.mautic.operator_email')
+    );
+
+    $this->app->booted(function (): void {
+        if ($this->app->routesAreCached()) {
+            return;
+        }
+
+        foreach ($this->app['router']->getRoutes() as $route) {
+            if ($route->uri() === 'mautic/application/register'
+                && $route->getControllerClass() === \CostaMateus\Mautic\Http\Controllers\MauticController::class) {
+                $route->middleware(['web', 'auth', 'can:manage-mautic']);
+            }
+        }
+    });
+}
+```
+
+In `config/services.php`, add `'mautic' => ['operator_email' => env('MAUTIC_OPERATOR_EMAIL')]`
+and set `MAUTIC_OPERATOR_EMAIL` in the application's environment. This is
+consumer configuration. Use your application's existing Gate or policy when
+available. Rebuild configuration and route caches after deploying changes:
+
+```sh
+php artisan config:cache
+php artisan route:cache
+php artisan route:list -vv --path=mautic
+```
+
+The cached route retains its middleware. Keep access to the cached
+configuration file restricted because it contains resolved connection
+credentials. Keep authorization query strings, cookies, and token exchange
+payloads out of application and proxy logs. Use HTTPS, retain the PHP session
+across the Mautic redirect,
+and configure native PHP session storage or affinity consistently when
+multiple application servers handle registration. With the `web` middleware,
+the callback also checks the Laravel session and authenticated identity that
+started registration. Start registration again after switching users,
+regenerating the session, or letting the ten-minute state expire. Starting
+registration again for the same connection replaces its previous pending state
+in that browser session.
+
+### Configure named connections
+
+Copy the existing `main` entry under `connections` in `config/mautic.php`
+to add an OAuth connection. Give it a separate base URL, client ID, secret, and
+registered callback as appropriate. Keep credentials in the application
+environment and read them from configuration files. Set `default` to the
+connection name used by `Mautic::request()`. For a single call, use
+`Mautic::requestOn('secondary', 'GET', 'contacts')` without changing the
+default. The OAuth access and refresh tokens are stored by connection and
+renewed when the access token expires.
+
+
+
+## Upgrading from v5 to the upcoming v6 (unreleased)
+
+### Factory overrides
+
+In v5, `Mautic::request()` sent API requests through
+`MauticFactory::callMautic($method, $endpoints, $body, $token)`. When an OAuth
+access token expired and a refresh token was available, the manager called
+`MauticFactory::refreshToken(string $refreshToken)`. Both hooks relied on
+implicit configuration.
+
+The upcoming v6 keeps both public methods available for direct callers.
+`callMautic()` uses the default connection. Direct calls to `refreshToken()`
+use the current default OAuth connection and require the supplied refresh token
+to match its latest scoped record. `request()` and `requestOn()` now use these
+connection-aware hooks instead:
+
+| Override | When the manager calls it |
+| --- | --- |
+| `callConnection(array $config, $method, $endpoint, $body, $token)` | To send the API request. For Basic Authentication, `$token` is `null`. |
+| `renew(array $config): MauticConsumer\|array\|null` | When the selected connection has an expired OAuth token. The base implementation locks that connection, rechecks its latest token, and refreshes only if needed. It returns a token record, a decoded upstream error array, or `null`. Operational failures can throw. |
+
+Move custom transport or renewal instrumentation to the new hooks. Use the
+provided configuration, including `$config['name']`, throughout. Delegate
+renewal to the parent method to retain connection-specific locking, token
+selection, and persistence. Never log credentials, tokens, or full connection
+configuration.
+
+**Before (v5)**
+
+```php
+class CustomMauticFactory extends \CostaMateus\Mautic\Factories\MauticFactory
+{
+    public function callMautic($method, $endpoints, $body, $token)
+    {
+        logger()->debug('Sending a Mautic API request.');
+
+        return parent::callMautic($method, $endpoints, $body, $token);
+    }
+
+    public function refreshToken(string $refreshToken)
+    {
+        logger()->debug('Checking Mautic token renewal.');
+
+        return parent::refreshToken($refreshToken);
+    }
+}
+```
+
+**After (upcoming v6)**
+
+```php
+class CustomMauticFactory extends \CostaMateus\Mautic\Factories\MauticFactory
+{
+    public function callConnection(array $config, $method, $endpoint, $body, $token)
+    {
+        logger()->debug('Sending a Mautic API request.', ['connection' => $config['name']]);
+
+        return parent::callConnection($config, $method, $endpoint, $body, $token);
+    }
+
+    public function renew(array $config): \CostaMateus\Mautic\Models\MauticConsumer|array|null
+    {
+        logger()->debug('Checking Mautic token renewal.', ['connection' => $config['name']]);
+
+        return parent::renew($config);
+    }
+}
+```
+
+Keep binding the custom factory to `mautic.factory` before the manager is
+resolved. Update overrides or mocks of the legacy hooks if they are intended
+to intercept manager calls.
+
+The facade and the signature of `Mautic::request()` remain unchanged. It uses
+the default connection and continues returning decoded responses or the HTTP
+status code for HTTP client errors. `Mautic::requestOn()` selects a connection
+for one request. Basic Authentication still works without an OAuth token table.
+
+### Upgrading OAuth token storage
+
+Back up the consumer table and configuration. Pause requests and workers using
+OAuth, install the updated package, and publish the missing migration. Do not
+overwrite your published configuration.
+
+```sh
+php artisan vendor:publish --provider="CostaMateus\Mautic\MauticServiceProvider"
+php artisan migrate
+```
+
+Run migrations before restarting the updated workers. Existing rows are
+preserved, and rows without a verified connection require a new browser
+authorization. When you can independently confirm the origin of a specific
+legacy row, associate it using your application's administrative console:
+
+```php
+app(\CostaMateus\Mautic\Factories\MauticFactory::class)
+    ->associateLegacyToken($verifiedTokenId, 'your_connection');
+```
+
+For workers on multiple hosts sharing the token table, set
+`mautic.token_lock_store` to the same shared cache store with atomic locks.
+The default `file` store coordinates workers using the same local cache path.
+Workers sharing a token table across hosts must share the atomic lock backend
+and its cache prefix. For a Laravel database store, set `token_lock_store` to
+`database` and provision Laravel's cache and cache-lock tables in a database
+reachable by every worker. Locks are scoped by connection name, base URL,
+and OAuth client ID. A worker waits up to 15 seconds and holds a 60-second
+lease. Separate file stores, databases, or prefixes can allow duplicate
+refreshes and waste rotating refresh tokens.
+
+Rolling back the new migration retains token payloads but removes connection
+associations. A refresh token rotated at Mautic cannot be restored by rolling
+back the schema or a backup. Reauthorize if a token is no longer valid or its
+origin cannot be verified. Basic Authentication works without the token table.
 
 # Usage
 Add Mautic Facade in your controller.
 ```php
 use CostaMateus\Mautic\Facades\Mautic;
 ```
+
+`Mautic::request()` uses the configured default connection. To select a
+connection for just one request, use `Mautic::requestOn('your_connection', 'GET', 'contacts')`.
+
 #### Send a request to mautic ( Example )
 Create a new contact in mautic.
 ```php
 $params = array(
-    'firstname' => 'Prince',
-    'lastname'  => 'Ali Khan',
-    'email'     => 'princealikhan08@gmail.com'
+    'firstname' => 'Mateus',
+    'lastname'  => 'Costa',
+    'email'     => 'mateus@costamateus.com.br'
 );
 
 Mautic::request('POST','contacts/new',$params);
@@ -218,7 +416,7 @@ Mautic::request('Delete','contacts/1/delete');
     "contacts/list/fields",
     "contacts/{contact_id}/notes",
     "contacts/{contact_id}/segments",
-    "contacts/{contact_id}/campaigns"
+    "contacts/{contact_id}/campaigns",
     "contacts/{contact_id}/events",
     "contacts/{contact_id}/activity",
     "contacts/activity",

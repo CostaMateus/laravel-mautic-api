@@ -23,5 +23,7 @@ class MauticConsumer extends Model
         "expires",
         "token_type",
         "refresh_token",
+        "connection",
+        "connection_identity",
     ];
 }

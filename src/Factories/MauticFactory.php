@@ -3,215 +3,309 @@
 namespace CostaMateus\Mautic\Factories;
 
 use GuzzleHttp\Client;
-use Mautic\Auth\ApiAuth;
-use Illuminate\Support\Arr;
+use Illuminate\Http\Request;
 use InvalidArgumentException;
+use Illuminate\Support\Facades\Cache;
 use GuzzleHttp\Exception\ClientException;
+use GuzzleHttp\Exception\TransferException;
 use CostaMateus\Mautic\Models\MauticConsumer;
+use CostaMateus\Mautic\Exceptions\MauticException;
+use Illuminate\Contracts\Cache\LockTimeoutException;
 
 class MauticFactory
 {
-    /**
-     * Get default connection.
-     *
-     * @return array
-     */
     public function getDefaultConnection()
     {
-        $connectionName = config( "mautic.default" );
-
-        return config( "mautic.connections" )[ $connectionName ];
+        return config('mautic.connections')[ config('mautic.default') ];
     }
 
-    /**
-     * Check AccessToken Expiration Time.
-     *
-     * @param int $expireTimestamp
-     *
-     * @return bool
-     */
-    public function checkExpirationTime( int $expireTimestamp )
+    public function checkExpirationTime(int $expireTimestamp)
     {
-        $now = time();
-
-        return $now >= $expireTimestamp;
+        return time() >= $expireTimestamp;
     }
 
-    /**
-     * Make a new Mautic client.
-     *
-     * @param array $config
-     *
-     * @return MauticConsumer
-     */
-    public function make( array $config )
+    public function make(array $config)
     {
-        $config = $this->getConfig( $config );
-
-        return $this->getClient( $config );
+        return $this->getClient($this->getConfig($config));
     }
 
-    /**
-     * Call Mautic Api
-     *
-     * @param string $method
-     * @param string $endpoints
-     * @param array  $body
-     * @param string $token
-     *
-     * @return mixed
-     */
-    public function callMautic( $method, $endpoints, $body, $token )
+    protected function getClient(array $config)
     {
-        $mauticURL = $this->getMauticUrl( "api/{$endpoints}" );
-        $conn = $this->getDefaultConnection();
-
-        $params = [];
-
-        if ( ! empty( $body ) )
-            foreach ( $body as $key => $item )
-                $params[ "form_params" ][ $key ] = $item;
-
-        if ( $conn[ "version" ] === "BasicAuth" )
-        {
-            $user = $conn[ "username" ];
-            $pass = $conn[ "password" ];
-            $b64 = base64_encode( "{$user}:{$pass}" );
-            $auth = "Basic {$b64}";
+        if (isset($_GET[ 'state' ]) || isset($_GET[ 'code' ]) || isset($_GET[ 'error' ])) {
+            return $this->completeAuthorization($_GET, $config[ 'name' ]);
         }
-        else
-        {
-            $auth = "Bearer {$token}";
+        if (PHP_SAPI === 'cli' || headers_sent()) {
+            throw new MauticException('Authorize this Mautic connection in a browser before making requests.');
         }
 
-        $headers = [
-            "headers" => [
-                "Authorization" => $auth,
-            ],
-        ];
+        header('Location: '.$this->beginAuthorization($config));
+        exit;
+    }
 
-        $client = new Client( $headers );
+    public function callMautic($method, $endpoints, $body, $token)
+    {
+        return $this->sendRequest($this->getDefaultConnection(), $method, $this->getMauticUrl('api/'.$endpoints), $body, $token);
+    }
 
-        try
-        {
-            $response = $client->request( $method, $mauticURL, $params );
+    public function callConnection(array $config, $method, $endpoint, $body, $token)
+    {
+        return $this->sendRequest($config, $method, $this->url($config, 'api/'.$endpoint), $body, $token);
+    }
 
-            return json_decode( $response->getBody(), true );
+    private function sendRequest(array $config, $method, string $url, $body, $token)
+    {
+        $authorization = $config[ 'version' ] === 'BasicAuth'
+            ? 'Basic '.base64_encode($config[ 'username' ].':'.$config[ 'password' ])
+            : 'Bearer '.$token;
+        $options = [ 'headers' => [ 'Authorization' => $authorization ] ];
+        if (!empty($body)) {
+            $options[ 'form_params' ] = $body;
         }
-        catch ( ClientException $e )
-        {
+
+        try {
+            $response = (new Client())->request($method, $url, $options);
+
+            return json_decode($response->getBody(), true);
+        } catch (ClientException $e) {
             return $e->getResponse()->getStatusCode();
         }
     }
 
-    /**
-     * Generate new token once old one expire and store in consumer table.
-     *
-     * @param string $refreshToken
-     *
-     * @return array|MauticConsumer
-     */
-    public function refreshToken( string $refreshToken )
+    public function latestToken(array $config): ?MauticConsumer
     {
-        $mauticURL = $this->getMauticUrl( "oauth/v2/token" );
-        $config = config( "mautic.connections.main" );
-        $client = new Client();
+        return MauticConsumer::where($this->tokenScope($this->getConfig($config)))->latest('id')->first();
+    }
 
-        try
-        {
-            $response = $client->request( "POST", $mauticURL, [
-                "form_params" => [
-                    "client_id" => $config[ "clientKey" ],
-                    "client_secret" => $config[ "clientSecret" ],
-                    "redirect_uri" => $config[ "callback" ],
-                    "refresh_token" => $refreshToken,
-                    "grant_type" => "refresh_token",
-                ],
-            ] );
+    public function refreshToken(string $refreshToken)
+    {
+        $config = $this->getConfig($this->getDefaultConnectionWithName());
 
-            $response = json_decode( $response->getBody(), true );
+        return $this->withTokenLock($config, function () use ($config, $refreshToken) {
+            $consumer = $this->latestToken($config);
+            if (!$consumer || !hash_equals($consumer->refresh_token, $refreshToken)) {
+                return [ 'error' => 'invalid_grant' ];
+            }
 
-            return MauticConsumer::create( [
-                "access_token" => $response[ "access_token" ],
-                "token_type" => $response[ "token_type" ],
-                "refresh_token" => $response[ "refresh_token" ],
-                "expires" => time() + $response[ "expires_in" ],
-            ] );
+            return $this->exchangeToken($config, [ 'grant_type' => 'refresh_token', 'refresh_token' => $refreshToken ]);
+        });
+    }
+
+    public function renew(array $config): MauticConsumer|array|null
+    {
+        return $this->withTokenLock($config, function () use ($config) {
+            $consumer = $this->latestToken($config);
+            if (!$consumer || !$this->checkExpirationTime($consumer->expires)) {
+                return $consumer;
+            }
+            if (!$consumer->refresh_token) {
+                return null;
+            }
+
+            return $this->exchangeToken($config, [ 'grant_type' => 'refresh_token', 'refresh_token' => $consumer->refresh_token ]);
+        });
+    }
+
+    public function beginAuthorization(array $config): string
+    {
+        $config = $this->getConfig($config);
+        $this->startSession();
+        $state = bin2hex(random_bytes(32));
+        $pending = array_filter($_SESSION[ 'mautic_authorization' ] ?? [], static fn (array $item) => $item[ 'expires' ] > time());
+        $pending[ $config[ 'name' ] ] = [
+            'state' => $state,
+            'browser' => $this->authorizationBrowser(),
+            'scope' => $this->tokenScope($config),
+            'callback' => $config[ 'callback' ],
+            'expires' => time() + 600,
+        ];
+        $_SESSION[ 'mautic_authorization' ] = $pending;
+
+        return $this->url($config, 'oauth/v2/authorize').'?'.http_build_query([
+            'grant_type' => 'authorization_code',
+            'client_id' => $config[ 'clientKey' ],
+            'redirect_uri' => $config[ 'callback' ],
+            'state' => $state,
+            'response_type' => 'code',
+        ], '', '&', PHP_QUERY_RFC3986);
+    }
+
+    public function completeAuthorization(array $query, ?string $expectedConnection = null): MauticConsumer
+    {
+        $state = $query[ 'state' ] ?? null;
+        $code = $query[ 'code' ] ?? null;
+        if (!is_string($state) || $state === '' || !is_string($code) || $code === '' || isset($query[ 'error' ])) {
+            throw new MauticException('Invalid Mautic authorization callback.');
         }
-        catch ( ClientException $e )
-        {
-            $response = $e->getResponse()->getBody();
-            $errors = json_decode( $response, true );
 
-            return $errors;
+        $this->startSession();
+        foreach ($_SESSION[ 'mautic_authorization' ] ?? [] as $name => $pending) {
+            if (!hash_equals($pending[ 'state' ], $state)) {
+                continue;
+            }
+            $name = (string) $name;
+            if (($pending[ 'browser' ] ?? null) !== $this->authorizationBrowser()
+                || ($expectedConnection !== null && $expectedConnection !== $name)) {
+                break;
+            }
+
+            unset($_SESSION[ 'mautic_authorization' ][ $name ]);
+            $config = $this->getConfig([ 'name' => $name ] + (config('mautic.connections')[ $name ] ?? []));
+            if ($pending[ 'expires' ] <= time() || $pending[ 'scope' ] !== $this->tokenScope($config)
+                || $pending[ 'callback' ] !== $config[ 'callback' ]) {
+                break;
+            }
+
+            $consumer = $this->withTokenLock($config, fn () => $this->exchangeToken(
+                $config, [ 'grant_type' => 'authorization_code', 'code' => $code ]
+            ));
+            if ($consumer instanceof MauticConsumer) {
+                return $consumer;
+            }
+            break;
         }
+
+        throw new MauticException('Invalid or expired Mautic authorization. Start registration again.');
     }
 
     /**
-     * Make a new Mautic url.
-     *
-     * @param null|string $endpoints
-     *
-     * @return string
+     * Use only after independently confirming the origin of this specific record.
      */
-    protected function getMauticUrl( ?string $endpoints = null )
+    public function associateLegacyToken(int $id, string $connection): bool
     {
-        $conn = $this->getDefaultConnection();
-        $url = $conn[ "baseUrl" ]."/";
+        $config = $this->getConfig([ 'name' => $connection ] + (config('mautic.connections')[ $connection ] ?? []));
 
-        return ( ! empty( $endpoints ) ) ? $url.$endpoints : $url;
+        return $this->withTokenLock($config, fn () => MauticConsumer::whereKey($id)
+            ->whereNull('connection')->whereNull('connection_identity')->update($this->tokenScope($config)) === 1);
     }
 
-    /**
-     * Get the configuration data.
-     *
-     * @param array $config
-     *
-     * @throws InvalidArgumentException
-     *
-     * @return array
-     */
-    protected function getConfig( array $config )
+    protected function getMauticUrl(?string $endpoints = null)
     {
-        $keys = [ "clientKey", "clientSecret" ];
-
-        foreach ( $keys as $key )
-            if ( ! array_key_exists( $key, $config ) )
-                throw new InvalidArgumentException( "The Mautic client requires configuration." );
-
-        return Arr::only( $config, [ "version", "baseUrl", "clientKey", "clientSecret", "callback" ] );
+        return $this->url($this->getDefaultConnection(), $endpoints ?? '');
     }
 
-    /**
-     * Get the Mautic client.
-     *
-     * @param array $setting
-     *
-     * @return MauticConsumer
-     */
-    protected function getClient( array $setting )
+    protected function getConfig(array $config)
     {
-        if ( session_status() !== PHP_SESSION_ACTIVE )
-        {
-            session_name( "mauticOAuth" );
-            session_start();
-        }
-
-        // Initiate the auth object
-        $initAuth = new ApiAuth( new Client() );
-        $auth = $initAuth->newAuth( $setting );
-
-        // Initiate process for obtaining an access token; this will redirect the user to the $authorizationUrl and/or
-        // set the access_tokens when the user is redirected back after granting authorization
-
-        if ( $auth->validateAccessToken() )
-        {
-            if ( $auth->accessTokenUpdated() )
-            {
-                $accessTokenData = $auth->getAccessTokenData();
-
-                return MauticConsumer::create( $accessTokenData );
+        foreach ([ 'baseUrl', 'version', 'clientKey', 'clientSecret', 'callback' ] as $key) {
+            if (!is_string($config[ $key ] ?? null) || $config[ $key ] === '') {
+                throw new InvalidArgumentException('The Mautic OAuth connection requires configuration.');
             }
         }
+        if ($config[ 'version' ] !== 'OAuth2') {
+            throw new InvalidArgumentException('The Mautic authorization route requires an OAuth2 connection.');
+        }
+        $url = parse_url($config[ 'baseUrl' ]);
+        if (!in_array(strtolower($url[ 'scheme' ] ?? ''), [ 'http', 'https' ], true) || empty($url[ 'host' ])
+            || isset($url[ 'query' ]) || isset($url[ 'fragment' ]) || isset($url[ 'user' ])) {
+            throw new InvalidArgumentException('The Mautic OAuth connection requires an HTTP base URL.');
+        }
+
+        if (!isset($config[ 'name' ])) {
+            $matches = array_filter(config('mautic.connections', []), static fn (array $candidate) => $candidate === $config);
+            if (count($matches) !== 1) {
+                throw new InvalidArgumentException('The Mautic OAuth connection must have an unambiguous configured name.');
+            }
+            $config[ 'name' ] = (string) array_key_first($matches);
+        }
+        if (!is_string($config[ 'name' ]) || $config[ 'name' ] === '' || mb_strlen($config[ 'name' ]) > 191) {
+            throw new InvalidArgumentException('The Mautic OAuth connection name is invalid.');
+        }
+
+        return $config;
+    }
+
+    private function getDefaultConnectionWithName(): array
+    {
+        return [ 'name' => config('mautic.default') ] + $this->getDefaultConnection();
+    }
+
+    private function tokenScope(array $config): array
+    {
+        return [
+            'connection' => $config[ 'name' ],
+            'connection_identity' => hash('sha256', json_encode([
+                $config[ 'name' ], rtrim($config[ 'baseUrl' ], '/'), $config[ 'clientKey' ],
+            ], JSON_THROW_ON_ERROR)),
+        ];
+    }
+
+    private function url(array $config, string $endpoint): string
+    {
+        return rtrim($config[ 'baseUrl' ], '/').'/'.$endpoint;
+    }
+
+    private function authorizationBrowser(): ?array
+    {
+        if (!app()->bound('request')) {
+            return null;
+        }
+        $request = app('request');
+        if (!$request instanceof Request || !$request->hasSession()) {
+            return null;
+        }
+
+        return [ $request->session()->getId(), $request->user()?->getAuthIdentifier() ];
+    }
+
+    private function startSession(): void
+    {
+        if (session_status() !== PHP_SESSION_ACTIVE) {
+            session_name('mauticOAuth');
+            if (!session_start()) {
+                throw new MauticException('Could not start the Mautic authorization session.');
+            }
+        }
+    }
+
+    private function withTokenLock(array $config, callable $operation)
+    {
+        // ponytail: the default file lock covers one host; use a shared atomic cache store for multiple hosts.
+        try {
+            return Cache::store(config('mautic.token_lock_store', 'file'))
+                ->lock('mautic:token:'.$this->tokenScope($config)[ 'connection_identity' ], 60)
+                ->block(15, $operation);
+        } catch (LockTimeoutException) {
+            throw new MauticException('Mautic token storage is busy. Try again shortly.');
+        }
+    }
+
+    private function exchangeToken(array $config, array $grant): MauticConsumer|array|null
+    {
+        try {
+            $response = (new Client())->post($this->url($config, 'oauth/v2/token'), [
+                'form_params' => $grant + [
+                    'client_id' => $config[ 'clientKey' ],
+                    'client_secret' => $config[ 'clientSecret' ],
+                    'redirect_uri' => $config[ 'callback' ],
+                ],
+                'allow_redirects' => false,
+                'connect_timeout' => 5,
+                'timeout' => 10,
+            ]);
+        } catch (ClientException $e) {
+            $error = json_decode($e->getResponse()->getBody(), true);
+
+            return is_array($error) ? $error : null;
+        } catch (TransferException) {
+            throw new MauticException('Mautic token exchange did not complete.');
+        }
+
+        $data = json_decode($response->getBody(), true);
+        $now = time();
+        $lifetime = filter_var($data[ 'expires_in' ] ?? null, FILTER_VALIDATE_INT, [
+            'options' => [ 'min_range' => 1, 'max_range' => PHP_INT_MAX - $now ],
+        ]);
+        if ($response->getStatusCode() >= 300 || $lifetime === false
+            || !is_string($data[ 'access_token' ] ?? null) || $data[ 'access_token' ] === ''
+            || !is_string($data[ 'refresh_token' ] ?? null) || $data[ 'refresh_token' ] === ''
+            || !is_string($data[ 'token_type' ] ?? null) || strcasecmp($data[ 'token_type' ], 'bearer') !== 0) {
+            throw new MauticException('Mautic did not return a valid OAuth token pair.');
+        }
+
+        return MauticConsumer::create($this->tokenScope($config) + [
+            'access_token' => $data[ 'access_token' ],
+            'refresh_token' => $data[ 'refresh_token' ],
+            'token_type' => $data[ 'token_type' ],
+            'expires' => $now + $lifetime,
+        ]);
     }
 }

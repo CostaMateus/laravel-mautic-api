@@ -2,6 +2,7 @@
 
 namespace CostaMateus\Mautic;
 
+use InvalidArgumentException;
 use GrahamCampbell\Manager\AbstractManager;
 use Illuminate\Contracts\Config\Repository;
 use CostaMateus\Mautic\Models\MauticConsumer;
@@ -53,37 +54,40 @@ class Mautic extends AbstractManager
      */
     public function request( ?string $method = null, ?string $endpoints = null, ?array $body = null )
     {
-        if ( $this->factory->getDefaultConnection()[ "version" ] === "BasicAuth" ) {
-            return $this->factory->callMautic( $method, $endpoints, $body, null );
+        return $this->requestOn($this->getDefaultConnection(), $method, $endpoints, $body);
+    }
+
+    public function requestOn(string $connection, ?string $method = null, ?string $endpoints = null, ?array $body = null)
+    {
+        $config = $this->getConnectionConfig($connection);
+        if ($config[ 'version' ] === 'BasicAuth') {
+            return $this->factory->callConnection($config, $method, $endpoints, $body, null);
         }
 
-        $consumer = MauticConsumer::orderByDesc( "id" )->first();
-
-        if ( empty( $consumer ) ) {
-            // No consumer exists, create new one via OAuth flow
-            $consumer = $this->factory->make( config( "mautic.connections.main" ) );
-        } elseif ( $this->factory->checkExpirationTime( $consumer->expires ) ) {
-            // Token expired, try to refresh first
-            if ( $consumer->refresh_token ) {
-                $refreshedConsumer = $this->factory->refreshToken( $consumer->refresh_token );
-
-                if ( $refreshedConsumer instanceof MauticConsumer ) {
-                    $consumer = $refreshedConsumer;
-                } else {
-                    // Refresh failed, fall back to new OAuth flow
-                    $consumer = $this->factory->make( config( "mautic.connections.main" ) );
-                }
-            } else {
-                // No refresh token available, create new one via OAuth flow
-                $consumer = $this->factory->make( config( "mautic.connections.main" ) );
-            }
+        $consumer = $this->factory->latestToken($config);
+        if ($consumer && $this->factory->checkExpirationTime($consumer->expires)) {
+            $consumer = $this->factory->renew($config);
+        }
+        if (!$consumer instanceof MauticConsumer) {
+            $consumer = $this->factory->make($config);
         }
 
         if ( ! $consumer instanceof MauticConsumer ) {
             throw new MauticException( "Mautic OAuth authorization did not return an access token." );
         }
 
-        return $this->factory->callMautic( $method, $endpoints, $body, $consumer->access_token );
+        return $this->factory->callConnection($config, $method, $endpoints, $body, $consumer->access_token);
+    }
+
+    public function getConnectionConfig(?string $name = null): array
+    {
+        $name ??= $this->getDefaultConnection();
+        $config = $this->config->get('mautic.connections', [])[ $name ] ?? null;
+        if ($name === '' || !is_array($config)) {
+            throw new InvalidArgumentException('The named Mautic connection is not configured.');
+        }
+
+        return [ 'name' => $name ] + $config;
     }
 
     /**
