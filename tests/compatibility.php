@@ -17,6 +17,13 @@ if (PHP_SAPI === 'cli-server') {
         return;
     }
 
+    if ($_SERVER[ 'REQUEST_URI' ] === '/service-a/api/upstream-error') {
+        http_response_code(503);
+        echo '{"error":"fixture-private-body"}';
+
+        return;
+    }
+
     if ($_SERVER[ 'REQUEST_URI' ] === '/service-a/api/redirect') {
         header('Location: http://127.0.0.1:1/unauthorized-origin', true, 307);
 
@@ -500,6 +507,14 @@ try {
             check($manager->request('GET', 'contacts')[ 'authorization' ] === $a && $manager->getDefaultConnection() === 'service-a',
                 'Named request altered the default or the valid token was not reused');
             check($manager->requestOn('basic', 'GET', 'contacts')[ 'authorization' ] === 'Basic '.base64_encode('user:pass'), 'Basic failed alongside Client Credentials');
+            try {
+                $manager->getFactory()->callConnection($manager->getConnectionConfig('service-a'),
+                    'GET', 'upstream-error', null, 'fixture-bearer');
+                throw new RuntimeException('Direct bearer request accepted a 503');
+            } catch (\CostaMateus\Mautic\Exceptions\MauticException $error) {
+                check(!str_contains($error->getMessage(), 'fixture-private-body') && $error->getPrevious() === null,
+                    'Direct bearer request leaked the upstream error');
+            }
             check($manager->requestOn('service-a', 'POST', 'redirect') === 307, 'API request followed a redirect');
             check($manager->requestOn('service-a', 'POST', 'forbidden') === 403
                 && $manager->request('GET', 'contacts')[ 'authorization' ] === $a, 'A 403 evicted a valid token');

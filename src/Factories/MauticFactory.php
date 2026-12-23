@@ -85,7 +85,7 @@ class MauticFactory
         exit;
     }
 
-    public function callMautic($method, $endpoints, $body, $token)
+    public function callMautic($method, $endpoints, #[\SensitiveParameter] $body, #[\SensitiveParameter] $token)
     {
         return $this->sendRequest($this->getDefaultConnection(), $method, $this->getMauticUrl('api/'.$endpoints), $body, $token);
     }
@@ -122,6 +122,12 @@ class MauticFactory
             return json_decode($response->getBody(), true);
         } catch (ClientException $e) {
             return $e->getResponse()->getStatusCode();
+        } catch (GuzzleException $e) {
+            if (isset($transport)) {
+                throw new MauticException('Mautic Client Credentials API request failed.');
+            }
+
+            throw $e;
         }
     }
 
