@@ -137,10 +137,42 @@ use CostaMateus\Mautic\MauticServiceProvider;
 use CostaMateus\Mautic\Models\MauticConsumer;
 
 error_reporting(E_ALL);
-set_error_handler(static function ($severity, $message, $file, $line) {
-    if (error_reporting() & $severity) {
-        throw new ErrorException($message, 0, $severity, $file, $line);
+
+// Keep the experimental PHP 8.6 / Laravel 12 run functional while reporting
+// known upstream diagnostics. Do not ignore other diagnostics.
+$knownUpstreamDiagnostics = [
+    \Illuminate\Container\Container::class => [ [ E_DEPRECATED, 'Function spl_object_hash() is deprecated since 8.6, consider using spl_object_id() instead' ] ],
+    \Illuminate\Support\Str::class => [ [ E_DEPRECATED, 'Function mb_split() is deprecated since 8.6, because the underlying library is no longer maintained' ] ],
+    \Illuminate\Session\ArraySessionHandler::class => [
+        [ E_WARNING, 'Class Illuminate\\Session\\ArraySessionHandler implementing SessionHandlerInterface is missing the create_sid() method which will be required in PHP 9.0' ],
+        [ E_WARNING, 'Class Illuminate\\Session\\ArraySessionHandler implementing SessionHandlerInterface is missing the validateId() method which will be required in PHP 9.0' ],
+    ],
+];
+$knownDiagnosticsByFile = [];
+foreach ($knownUpstreamDiagnostics as $class => $diagnostics) {
+    $file = $loader->findFile($class);
+    if ($file !== false && ($path = realpath($file)) !== false) {
+        $knownDiagnosticsByFile[ $path ] = $diagnostics;
     }
+}
+$upstreamDiagnostics = [];
+set_error_handler(static function ($severity, $message, $file, $line) use ($knownDiagnosticsByFile, &$upstreamDiagnostics) {
+    if (!(error_reporting() & $severity)) {
+        return true;
+    }
+
+    if (PHP_VERSION_ID >= 80600 && PHP_VERSION_ID < 80700
+        && str_starts_with(Application::VERSION, '12.')
+        && in_array([ $severity, $message ], $knownDiagnosticsByFile[ realpath($file) ] ?? [], true)) {
+        $upstreamDiagnostics[ $message ] = ($upstreamDiagnostics[ $message ] ?? 0) + 1;
+        if ($upstreamDiagnostics[ $message ] === 1) {
+            fwrite(STDERR, 'Known upstream diagnostic (severity '.$severity.'): '.$message.' in '.$file.':'.$line.PHP_EOL);
+        }
+
+        return true;
+    }
+
+    throw new ErrorException($message, 0, $severity, $file, $line);
 });
 
 function check($condition, string $message): void
@@ -191,6 +223,26 @@ try {
     $app->boot();
 
     $tests = [];
+    $tests[ 'unexpected warnings and package deprecations still fail' ] = static function () {
+        foreach ([ E_USER_WARNING, E_USER_DEPRECATED ] as $severity) {
+            try {
+                trigger_error('compatibility policy regression fixture', $severity);
+            } catch (ErrorException $error) {
+                check($error->getSeverity() === $severity, 'Diagnostic severity changed');
+                continue;
+            }
+            throw new RuntimeException('Unexpected diagnostic did not fail');
+        }
+    };
+    $tests[ 'unexpected native warnings still fail' ] = static function () use ($cachePath) {
+        try {
+            file_get_contents($cachePath.'/missing-policy-fixture');
+        } catch (ErrorException $error) {
+            check($error->getSeverity() === E_WARNING, 'Native warning severity changed');
+            return;
+        }
+        throw new RuntimeException('Unexpected native warning did not fail');
+    };
     $tests[ 'provider boots without application facade aliases and merges defaults' ] = static function () use ($app) {
         $app->register(MauticServiceProvider::class);
         check(config('mautic.default') === 'main', 'Missing package configuration defaults');
@@ -1289,10 +1341,17 @@ try {
         } catch (Throwable $e) {
             $failures++;
             $results[] = 'FAIL '.$name.': '.$e->getMessage();
+            if ($e instanceof ErrorException) {
+                $results[] = '  PHP diagnostic '.$e->getSeverity().' at '.$e->getFile().':'.$e->getLine();
+            }
         }
     }
     echo implode(PHP_EOL, $results).PHP_EOL;
     echo count($tests).' checks, '.$failures.' failures; PHP '.PHP_VERSION.'; Laravel '.Application::VERSION.PHP_EOL;
+    echo 'Known upstream diagnostics: '.array_sum($upstreamDiagnostics).PHP_EOL;
+    foreach ($upstreamDiagnostics as $message => $count) {
+        echo '  '.$count.' × '.$message.PHP_EOL;
+    }
 } finally {
     (new Filesystem())->deleteDirectory($cachePath);
     if (session_status() === PHP_SESSION_ACTIVE) {
