@@ -1330,6 +1330,9 @@ try {
         } catch (Throwable $e) {
             $failures++;
             $results[] = 'FAIL '.$name.': '.$e->getMessage();
+            if ($e instanceof ErrorException) {
+                $results[] = '  PHP diagnostic '.$e->getSeverity().' at '.$e->getFile().':'.$e->getLine();
+            }
         }
     }
     echo implode(PHP_EOL, $results).PHP_EOL;
