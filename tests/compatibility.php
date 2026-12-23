@@ -286,7 +286,26 @@ try {
         }
     };
 
-    $tests[ 'two expired connections renew independently and reuse their own rotated tokens' ] = static function () use ($manager, $address) {
+    $tests[ 'custom factory intercepts requests and renewals without mixing connections' ] = static function () use ($app, $address) {
+        $factory = new class extends MauticFactory {
+            public array $requests = [];
+            public array $renewals = [];
+
+            public function callConnection(array $config, $method, $endpoint, $body, $token)
+            {
+                $this->requests[] = $config[ 'name' ];
+
+                return parent::callConnection($config, $method, $endpoint, $body, $token);
+            }
+
+            public function renew(array $config): MauticConsumer|array|null
+            {
+                $this->renewals[] = $config[ 'name' ];
+
+                return parent::renew($config);
+            }
+        };
+        $manager = new Mautic($app[ 'config' ], $factory);
         config([ 'mautic.connections.secondary' => [
             'version' => 'OAuth2', 'baseUrl' => 'http://'.$address.'/secondary/',
             'clientKey' => 'second-key', 'clientSecret' => 'second-secret',
@@ -299,7 +318,10 @@ try {
             $manager->setDefaultConnection('main');
             check($manager->request('GET', 'contacts')[ 'authorization' ] === 'Bearer renewed', 'Main renewal mixed instances');
             $manager->setDefaultConnection('secondary');
-            check($manager->request('GET', 'contacts')[ 'authorization' ] === 'Bearer second-renewed', 'Secondary lost its rotated token');
+            check($manager->requestOn('secondary', 'GET', 'contacts')[ 'authorization' ] === 'Bearer second-renewed',
+                'Named request lost the rotated token');
+            check($factory->requests === [ 'secondary', 'main', 'secondary' ], 'Request override did not receive the selected connection');
+            check($factory->renewals === [ 'secondary', 'main' ], 'Renewal override did not receive only the expired connections');
             check(MauticConsumer::where('connection', 'secondary')->where('refresh_token', 'second-next')->count() === 1,
                 'Secondary refresh token was not isolated or was renewed twice');
         } finally {
@@ -342,28 +364,6 @@ try {
         ]))->getStatusCode() === 400, 'Callback accepted consumed state');
     };
 
-    $tests[ 'named request rejects an empty connection instead of using the default' ] = static function () use ($manager) {
-        try {
-            $manager->requestOn('', 'GET', 'contacts');
-        } catch (InvalidArgumentException) {
-            return;
-        }
-        throw new RuntimeException('Empty connection silently used the default');
-    };
-
-    $tests[ 'renewal rechecks the token after acquiring the lock' ] = static function () use ($factory, $manager) {
-        $config = $manager->getConnectionConfig('main');
-        $count = MauticConsumer::count();
-        $fresh = $factory->latestToken($config);
-        check($factory->renew($config)->id === $fresh->id, 'A waiter failed to reuse the already rotated token');
-        check(MauticConsumer::count() === $count, 'A waiter persisted a second token');
-    };
-
-    $tests[ 'unverified records and tokens for a reconfigured instance require authorization' ] = static function () use ($manager) {
-        $legacy = MauticConsumer::create([ 'access_token' => 'unknown', 'refresh_token' => 'unknown-refresh', 'token_type' => 'bearer', 'expires' => time() + 3600 ]);
-        $oldUrl = config('mautic.connections.main.baseUrl');
-        config([ 'mautic.connections.main.baseUrl' => $oldUrl.'/changed' ]);
-        try {
     $tests[ 'callback rejects a different Laravel session even with the native cookie' ] = static function () use ($app, $manager, $factory) {
         $request = Request::create('/mautic/application/register');
         $session = new \Illuminate\Session\Store('test', new \Illuminate\Session\ArraySessionHandler(120));
@@ -400,6 +400,28 @@ try {
         }
     };
 
+    $tests[ 'named request rejects an empty connection instead of using the default' ] = static function () use ($manager) {
+        try {
+            $manager->requestOn('', 'GET', 'contacts');
+        } catch (InvalidArgumentException) {
+            return;
+        }
+        throw new RuntimeException('Empty connection silently used the default');
+    };
+
+    $tests[ 'renewal rechecks the token after acquiring the lock' ] = static function () use ($factory, $manager) {
+        $config = $manager->getConnectionConfig('main');
+        $count = MauticConsumer::count();
+        $fresh = $factory->latestToken($config);
+        check($factory->renew($config)->id === $fresh->id, 'A waiter failed to reuse the already rotated token');
+        check(MauticConsumer::count() === $count, 'A waiter persisted a second token');
+    };
+
+    $tests[ 'unverified records and tokens for a reconfigured instance require authorization' ] = static function () use ($manager) {
+        $legacy = MauticConsumer::create([ 'access_token' => 'unknown', 'refresh_token' => 'unknown-refresh', 'token_type' => 'bearer', 'expires' => time() + 3600 ]);
+        $oldUrl = config('mautic.connections.main.baseUrl');
+        config([ 'mautic.connections.main.baseUrl' => $oldUrl.'/changed' ]);
+        try {
             $manager->request('GET', 'contacts');
         } catch (\CostaMateus\Mautic\Exceptions\MauticException) {
             check($legacy->fresh()->connection === null, 'An unverified token was reassigned');
