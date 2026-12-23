@@ -12,6 +12,8 @@
 
 ### Added
 
+- Add typed Contacts and Emails resources, connection selection via `on()`, and structured responses and exceptions.
+
 - Add per-connection OAuth2 Client Credentials with in-memory access tokens. Require HTTPS by default, with an explicit loopback-only HTTP exception for development.
 - Add `Mautic::requestOn()` for requests that select a connection explicitly.
 
