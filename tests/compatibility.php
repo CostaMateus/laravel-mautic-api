@@ -3,6 +3,49 @@
 // One file doubles as a local HTTP server; no Mautic credentials or external calls.
 if (PHP_SAPI === 'cli-server') {
     header('Content-Type: application/json');
+    if (str_starts_with($_SERVER[ 'REQUEST_URI' ], '/advanced/api/')) {
+        $path = parse_url($_SERVER[ 'REQUEST_URI' ], PHP_URL_PATH);
+        if (str_ends_with($path, '/slow')) {
+            usleep(200000);
+            echo '{}';
+            return;
+        }
+        if (str_ends_with($path, '/bytes') || str_ends_with($path, '/compressed') || str_ends_with($path, '/chunked')) {
+            header('Content-Type: text/plain');
+            $content = str_repeat('x', (int) ($_GET[ 'size' ] ?? 64));
+            if (str_ends_with($path, '/compressed')) {
+                header('Content-Encoding: gzip');
+                $content = gzencode($content);
+                header('Content-Length: '.strlen($content));
+            }
+            if (str_ends_with($path, '/chunked')) {
+                header('Transfer-Encoding: chunked');
+                foreach (str_split($content, 100) as $part) {
+                    printf("%x\r\n%s\r\n", strlen($part), $part);
+                }
+                echo "0\r\n\r\n";
+                return;
+            }
+            echo $content;
+            return;
+        }
+        if (str_ends_with($path, '/broken')) {
+            echo '{';
+            return;
+        }
+        if (str_ends_with($path, '/json-value')) {
+            echo $_GET[ 'value' ] ?? 'null';
+            return;
+        }
+        header('Set-Cookie: fixture=private');
+        header('Cache-Control: no-cache', false);
+        header('Cache-Control: no-store', false);
+        echo json_encode([
+            'method' => $_SERVER[ 'REQUEST_METHOD' ], 'query' => $_GET,
+            'form' => $_POST, 'body' => file_get_contents('php://input'),
+        ]);
+        return;
+    }
     if (in_array($_SERVER[ 'REQUEST_URI' ], [ '/api/typed-fixture', '/api/contacts/777' ], true)) {
         echo '{"contact":{"id":777}}';
 
@@ -1012,6 +1055,215 @@ try {
                 instanceof \CostaMateus\Mautic\Http\Transport\GuzzleTransport, 'Custom transport leaked into a different container');
         } finally {
             Application::setInstance($app);
+        }
+    };
+
+    $tests[ 'advanced HTTP preserves wire semantics and bounds decoded physical responses' ] = static function () use ($app, $address) {
+        config([ 'mautic.connections.advanced' => [
+            'version' => 'BasicAuth', 'username' => 'fixture', 'password' => 'fixture',
+            'baseUrl' => 'http://'.$address.'/advanced', 'http' => [ 'max_response_bytes' => 512 ],
+        ] ]);
+        $manager = $app->make('mautic');
+        $previous = $manager->getDefaultConnection();
+        $manager->setDefaultConnection('advanced');
+        $base = $manager->http()->withQueryParameters([ 'nested' => [ 'old' => 1 ], 'zero' => 0, 'false' => false, 'empty' => '', 'omit' => null ]);
+        $manager->setDefaultConnection($previous);
+        $result = $base->get('echo', [ 'nested' => [ 'new' => 2 ] ])->json();
+        check($result->query->nested == (object) [ 'new' => '2' ] && $result->query->zero === '0'
+            && $result->query->false === '0' && $result->query->empty === '' && !isset($result->query->omit)
+            && $result->body === '', 'Advanced query or connection selection changed');
+        check($base->head('echo')->hasBody() === false, 'HEAD exposed a response body');
+        foreach ([ 'post', 'put', 'patch', 'delete' ] as $method) {
+            $response = $base->withJsonBody(null)->$method('echo');
+            check($response->json()->body === 'null' && $response->method() === strtoupper($method)
+                && $response->header('Set-Cookie') === null && count($response->headerValues('Cache-Control')) === 2,
+                'JSON body or response metadata changed');
+        }
+        check($base->send('post', 'echo', [ 'x' => 'a b' ])->json()->form->x === 'a b', 'Form body changed');
+        foreach ([ 'null', 'false', '0', '"text"', '[]', '{}' ] as $json) {
+            $value = $base->get('json-value', [ 'value' => $json ]);
+            check($value->isJson() && json_encode($value->json()) === $json, 'JSON root type changed');
+        }
+        $response = $base->get('json-value', [ 'value' => '{"success":false,"item":{"id":1}}' ]);
+        $response->json()->item->id = 2;
+        check($response->json()->item->id === 1 && $response->json()->success === false, 'Response shape or immutability changed');
+        $queryValue = 'original';
+        $snapshot = $base->withQueryParameters([ 'nested' => [ 'ref' => &$queryValue ] ]);
+        $queryValue = 'modified';
+        check($snapshot->get('echo')->json()->query->nested->ref === 'original', 'Builder retained a mutable query reference');
+        check(strlen($base->get('bytes', [ 'size' => 512 ])->body()) === 512, 'Exact-size body rejected');
+        foreach ([ 'bytes', 'compressed', 'chunked' ] as $endpoint) {
+            try {
+                $base->get($endpoint, [ 'size' => 513 ]);
+                throw new RuntimeException('Oversized physical response accepted');
+            } catch (\CostaMateus\Mautic\Exceptions\ResponseSizeExceededException $error) {
+                check($error->getStatusCode() === 200, 'Response size failure lost HTTP status');
+            }
+        }
+        try {
+            $base->get('broken');
+            throw new RuntimeException('Invalid JSON accepted');
+        } catch (\CostaMateus\Mautic\Exceptions\InvalidResponseException) {
+        }
+        try {
+            $base->timeout(0.025)->get('slow');
+            throw new RuntimeException('Physical timeout was not applied');
+        } catch (\CostaMateus\Mautic\Exceptions\TimeoutException $error) {
+            check($error->getPrevious() === null, 'Physical timeout attached a sensitive cause');
+        }
+        foreach ([ 'https://example.test/path', '//example.test', 'a/../b', 'a/%2e/b', 'a?query=1', 'a#b' ] as $endpoint) {
+            try {
+                $base->get($endpoint);
+                throw new RuntimeException('Invalid endpoint accepted');
+            } catch (\CostaMateus\Mautic\Exceptions\ConfigurationException) {
+            }
+        }
+        foreach ([ 'aUtHoRiZaTiOn' => 'invalid', 'X-Original-Method' => 'DELETE', 'Example' => "first\r\nsecond" ] as $name => $value) {
+            try {
+                $base->withHeaders([ $name => $value ]);
+                throw new RuntimeException('Unsafe header accepted');
+            } catch (\CostaMateus\Mautic\Exceptions\ConfigurationException) {
+            }
+        }
+    };
+
+    $tests[ 'advanced HTTP retries only eligible operations within the same budget' ] = static function () use ($app) {
+        $time = 0;
+        $delays = [];
+        $executor = new \CostaMateus\Mautic\Http\AdvancedHttp(
+            clock: static function () use (&$time) { return $time; },
+            sleep: static function ($delay) use (&$time, &$delays) { $time += $delay; $delays[] = $delay; },
+            jitter: static fn ($minimum, $maximum) => $maximum,
+            wallClock: static fn () => 1700000000,
+        );
+        $transport = new class implements \CostaMateus\Mautic\Contracts\BoundedHttpTransportInterface {
+            public array $statuses = [ 503, 429, 200, 503 ];
+            public int $attempts = 0;
+            public string $retryAfter = '1';
+            public function send(\Psr\Http\Message\RequestInterface $request, \CostaMateus\Mautic\Http\TransportOptions $options): \Psr\Http\Message\ResponseInterface
+            {
+                $this->attempts++;
+                $status = array_shift($this->statuses);
+                if ($status < 100) {
+                    throw new \GuzzleHttp\Exception\ConnectException('fixture private', $request, null, [ 'errno' => $status ]);
+                }
+                return new \GuzzleHttp\Psr7\Response($status, $status === 429 ? [ 'Retry-After' => $this->retryAfter ] : []);
+            }
+        };
+        $manager = new Mautic($app[ 'config' ], new MauticFactory($transport), $executor);
+        check($manager->on('advanced')->http()->retry(3)->get('echo')->status() === 200
+            && $delays === [ 250, 1000 ] && $transport->attempts === 3, 'Retry order or delay changed');
+        try {
+            $manager->on('advanced')->http()->retry(3)->post('echo');
+            throw new RuntimeException('Explicit write retry accepted');
+        } catch (\CostaMateus\Mautic\Exceptions\ConfigurationException) {
+            check($transport->attempts === 3, 'Write replay reached the transport');
+        }
+        try {
+            $manager->on('advanced')->http()->get('echo');
+            throw new RuntimeException('HTTP 503 accepted');
+        } catch (\CostaMateus\Mautic\Exceptions\ServerException) {
+            check($transport->attempts === 4, 'Default request retried');
+        }
+        $pending = $manager->on('advanced')->http();
+        foreach ([ 429, 502, 503, 504 ] as $status) {
+            $transport->statuses = [ $status, 200 ];
+            check($pending->retry(2)->get('echo')->status() === 200 && $transport->statuses === [], 'Eligible response was not retried');
+        }
+        $transport->retryAfter = gmdate('D, d M Y H:i:s \G\M\T', 1700000002);
+        $transport->statuses = [ 429, 200 ];
+        $pending->retry(2)->get('echo');
+        check(end($delays) === 2000, 'HTTP-date Retry-After was not respected');
+        $transport->statuses = [ 28, 7, 200 ];
+        check($pending->retry(3)->get('echo')->status() === 200 && $transport->statuses === [], 'Transient failures were not retried');
+        $transport->statuses = [ 60, 200 ];
+        try {
+            $pending->retry(3)->get('echo');
+            throw new RuntimeException('TLS failure was retried');
+        } catch (\CostaMateus\Mautic\Exceptions\TransportException $failure) {
+            check($transport->statuses === [ 200 ] && $failure->getPrevious() === null, 'TLS handling leaked or replayed the request');
+        }
+        foreach ([ 400, 401, 403, 404, 422, 500 ] as $status) {
+            $transport->statuses = [ $status, 200 ];
+            try {
+                $pending->retry(2)->get('echo');
+                throw new RuntimeException('Ineligible response retried');
+            } catch (\CostaMateus\Mautic\Exceptions\MauticException $failure) {
+                check($failure->getStatusCode() === $status && $transport->statuses === [ 200 ], 'Unexpected retry or HTTP status');
+            }
+        }
+        config([ 'mautic.connections.advanced.http.retry' => [ 'enabled' => true, 'max_elapsed_ms' => 100 ] ]);
+        $transport->statuses = [ 429, 200 ];
+        try {
+            $pending->get('echo');
+            throw new RuntimeException('Retry-After exceeded the budget');
+        } catch (\CostaMateus\Mautic\Exceptions\RateLimitException $failure) {
+            check($transport->statuses === [ 200 ] && $failure->getStatusCode() === 429, 'Budget lost the final rate limit error');
+            foreach ([ static fn () => $pending->post('echo'), static fn () => $pending->withoutRetries()->get('echo') ] as $call) {
+                $transport->statuses = [ 503, 200 ];
+                try {
+                    $call();
+                    throw new RuntimeException('Disabled or inherited write retry replayed');
+                } catch (\CostaMateus\Mautic\Exceptions\ServerException) {
+                    check($transport->statuses === [ 200 ], 'A forbidden retry was sent');
+                }
+            }
+        } finally {
+            config([ 'mautic.connections.advanced.http.retry' => [] ]);
+        }
+        $unsupported = new Mautic($app[ 'config' ], new MauticFactory(
+            new \CostaMateus\Mautic\Http\Transport\GuzzleTransport(new \GuzzleHttp\Client()),
+        ));
+        try {
+            $unsupported->on('advanced')->http()->get('echo');
+            throw new RuntimeException('Unverified bounded client accepted');
+        } catch (\CostaMateus\Mautic\Exceptions\ConfigurationException) {
+        }
+    };
+
+    $tests[ 'advanced Client Credentials invalidates after 401 without replaying or invalidating on 403' ] = static function () use ($app) {
+        $transport = new class implements \CostaMateus\Mautic\Contracts\BoundedHttpTransportInterface {
+            public int $issued = 0;
+            public array $bearers = [];
+            public bool $interrupted = false;
+
+            public function send(#[\SensitiveParameter] \Psr\Http\Message\RequestInterface $request,
+                \CostaMateus\Mautic\Http\TransportOptions $options): \Psr\Http\Message\ResponseInterface
+            {
+                if (str_ends_with($request->getUri()->getPath(), '/token')) {
+                    $this->issued++;
+                    return new \GuzzleHttp\Psr7\Response(200, [], json_encode([
+                        'access_token' => 'fixture-'.$this->issued, 'token_type' => 'Bearer', 'expires_in' => 3600,
+                    ]));
+                }
+                $this->bearers[] = $request->getHeaderLine('Authorization');
+                $status = match (count($this->bearers)) { 1 => 401, 2 => 403, default => 200 };
+                if ($status === 401 && $this->interrupted) {
+                    throw new \GuzzleHttp\Exception\ConnectException('Interrupted after response headers', $request, null,
+                        [ 'errno' => 28, 'http_code' => 401 ]);
+                }
+                return new \GuzzleHttp\Psr7\Response($status);
+            }
+        };
+        $app[ 'config' ]->set('mautic.connections.advanced_service', [
+            'version' => 'OAuth2', 'grant_type' => 'client_credentials', 'baseUrl' => 'https://example.test',
+            'clientKey' => 'fixture', 'clientSecret' => 'fixture',
+        ]);
+        foreach ([ false, true ] as $interrupted) {
+            $fixture = clone $transport;
+            $fixture->interrupted = $interrupted;
+            $manager = new Mautic($app[ 'config' ], new MauticFactory($fixture));
+            $request = $manager->on('advanced_service')->http()->retry(3);
+            foreach ([ 401, 403 ] as $status) {
+                try {
+                    $request->get('contacts');
+                    throw new RuntimeException('Authentication failure replayed');
+                } catch (\CostaMateus\Mautic\Exceptions\MauticException $failure) {
+                    check($failure->getStatusCode() === $status, 'Authentication error status changed');
+                }
+            }
+            check($request->get('contacts')->status() === 200 && $fixture->issued === 2
+                && $fixture->bearers === [ 'Bearer fixture-1', 'Bearer fixture-2', 'Bearer fixture-2' ], 'Client Credentials policy changed');
         }
     };
 

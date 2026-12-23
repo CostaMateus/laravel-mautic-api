@@ -403,6 +403,8 @@ origin cannot be verified. Basic Authentication works without the token table.
 # Usage
 
 See [Typed Contacts and Emails](docs/typed-resources.md) for the connection-bound resource API, responses, and exceptions.
+
+See the [advanced HTTP client](docs/advanced-http.md) for generic responses, limits, and opt-in retries.
 Add Mautic Facade in your controller.
 ```php
 use CostaMateus\Mautic\Facades\Mautic;

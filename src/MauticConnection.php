@@ -11,6 +11,7 @@ final readonly class MauticConnection
 
     public function contacts(): Contacts { return new Contacts($this->manager, $this->name); }
     public function emails(): Emails { return new Emails($this->manager, $this->name); }
+    public function http(): \CostaMateus\Mautic\Http\PendingRequest { return $this->manager->httpFor($this->name); }
     public function getConnectionName(): string { return $this->name; }
 
     public function __serialize(): array

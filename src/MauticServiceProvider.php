@@ -82,7 +82,7 @@ class MauticServiceProvider extends ServiceProvider
             $config = $app[ "config" ];
             $factory = $app[ "mautic.factory" ];
 
-            return new Mautic( $config, $factory );
+            return new Mautic( $config, $factory, $app->make(Http\AdvancedHttp::class) );
         } );
 
         $app->alias( "mautic", "CostaMateus\Mautic\Mautic" );
