@@ -12,6 +12,10 @@ Improve multi-instance support by ensuring that each configured Mautic connectio
 
 ## 2. HTTP transport
 
+The replaceable PSR-7 transport and its Guzzle adapter are implemented locally
+and remain unreleased. They preserve the existing API and OAuth profiles.
+See the [transport architecture](../architecture/overview.md#http-transport).
+
 Expose a replaceable transport with explicit query, form, JSON, and multipart options, configurable timeouts, and bounded streaming downloads. Define ZIP handling, redirect policy, and retry behavior. Verify requests and failure modes with a local server or an injected test transport. Limit automatic retries to operations with safe replay semantics.
 
 ## 3. Laravel integrations

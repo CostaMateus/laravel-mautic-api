@@ -2,6 +2,8 @@
 
 namespace CostaMateus\Mautic;
 
+use CostaMateus\Mautic\Contracts\HttpTransportInterface;
+use CostaMateus\Mautic\Http\Transport\GuzzleTransport;
 use Illuminate\Support\ServiceProvider;
 use Illuminate\Contracts\Foundation\Application;
 
@@ -29,6 +31,7 @@ class MauticServiceProvider extends ServiceProvider
     public function register() : void
     {
         $this->mergeConfigFrom( __DIR__."/config/mautic.php", "mautic" );
+        $this->app->singletonIf(HttpTransportInterface::class, GuzzleTransport::class);
         $this->registerFactory( $this->app );
         $this->registerManager( $this->app );
         $this->registerRoutes( $this->app );
@@ -44,6 +47,7 @@ class MauticServiceProvider extends ServiceProvider
         return [
             "mautic",
             "mautic.factory",
+            HttpTransportInterface::class,
         ];
     }
 
@@ -56,9 +60,9 @@ class MauticServiceProvider extends ServiceProvider
      */
     protected function registerFactory( Application $app ) : void
     {
-        $app->singleton( "mautic.factory", static function ()
+        $app->singleton( "mautic.factory", static function ($app)
         {
-            return new Factories\MauticFactory();
+            return new Factories\MauticFactory($app->make(HttpTransportInterface::class));
         } );
 
         $app->alias( "mautic.factory", "CostaMateus\Mautic\Factories\MauticFactory" );
