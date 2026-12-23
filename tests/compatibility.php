@@ -375,6 +375,7 @@ try {
         try {
             $url = $factory->beginAuthorization($manager->getConnectionConfig('main'));
             parse_str(parse_url($url, PHP_URL_QUERY), $query);
+            check(!array_key_exists('browser', $query), 'Authorization URL exposes the Laravel session and user identifiers');
             $original = $session->getId();
             $session->regenerate();
             $count = MauticConsumer::count();

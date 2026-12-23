@@ -125,7 +125,6 @@ class MauticFactory
             'client_id' => $config[ 'clientKey' ],
             'redirect_uri' => $config[ 'callback' ],
             'state' => $state,
-            'browser' => $this->authorizationBrowser(),
             'response_type' => 'code',
         ], '', '&', PHP_QUERY_RFC3986);
     }
