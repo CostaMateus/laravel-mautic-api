@@ -60,6 +60,10 @@ class Mautic extends AbstractManager
     public function requestOn(string $connection, ?string $method = null, ?string $endpoints = null, ?array $body = null)
     {
         $config = $this->getConnectionConfig($connection);
+        if ($config[ 'version' ] === 'OAuth2' && MauticFactory::oauthGrant($config) === 'client_credentials') {
+            return $this->factory->requestWithClientCredentials($config, $method, $endpoints, $body);
+        }
+        $this->factory->forgetClientCredentials($connection);
         if ($config[ 'version' ] === 'BasicAuth') {
             return $this->factory->callConnection($config, $method, $endpoints, $body, null);
         }

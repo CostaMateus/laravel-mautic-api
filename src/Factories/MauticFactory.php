@@ -8,12 +8,55 @@ use InvalidArgumentException;
 use Illuminate\Support\Facades\Cache;
 use GuzzleHttp\Exception\ClientException;
 use GuzzleHttp\Exception\TransferException;
+use GuzzleHttp\Exception\GuzzleException;
 use CostaMateus\Mautic\Models\MauticConsumer;
 use CostaMateus\Mautic\Exceptions\MauticException;
 use Illuminate\Contracts\Cache\LockTimeoutException;
+use CostaMateus\Mautic\Authentication\ClientCredentialsTokens;
 
 class MauticFactory
 {
+    private ?ClientCredentialsTokens $clientCredentials = null;
+
+    /** @internal */
+    public static function oauthGrant(array $config): string
+    {
+        $grant = array_key_exists('grant_type', $config) ? $config[ 'grant_type' ] : 'authorization_code';
+        if (!in_array($grant, [ 'authorization_code', 'client_credentials' ], true)) {
+            throw new InvalidArgumentException('Unsupported Mautic OAuth grant.');
+        }
+
+        return $grant;
+    }
+
+    /** @internal */
+    public function requestWithClientCredentials(#[\SensitiveParameter] array $config, $method, $endpoint, $body)
+    {
+        $tokens = $this->clientCredentials ??= $this->createClientCredentialsTokens();
+        $token = $tokens->get($config);
+        try {
+            $result = $this->callConnection($config, $method, $endpoint, $body, $token);
+        } catch (GuzzleException) {
+            throw new MauticException('Mautic Client Credentials API request failed.');
+        }
+        if ($result === 401) {
+            $tokens->forget($config[ 'name' ], $token);
+        }
+
+        return $result;
+    }
+
+    /** @internal */
+    public function forgetClientCredentials(string $name): void
+    {
+        $this->clientCredentials?->forget($name);
+    }
+
+    protected function createClientCredentialsTokens(): ClientCredentialsTokens
+    {
+        return new ClientCredentialsTokens();
+    }
+
     public function getDefaultConnection()
     {
         return config('mautic.connections')[ config('mautic.default') ];
@@ -42,22 +85,29 @@ class MauticFactory
         exit;
     }
 
-    public function callMautic($method, $endpoints, $body, $token)
+    public function callMautic($method, $endpoints, #[\SensitiveParameter] $body, #[\SensitiveParameter] $token)
     {
         return $this->sendRequest($this->getDefaultConnection(), $method, $this->getMauticUrl('api/'.$endpoints), $body, $token);
     }
 
-    public function callConnection(array $config, $method, $endpoint, $body, $token)
+    public function callConnection(#[\SensitiveParameter] array $config, $method, $endpoint, #[\SensitiveParameter] $body, #[\SensitiveParameter] $token)
     {
         return $this->sendRequest($config, $method, $this->url($config, 'api/'.$endpoint), $body, $token);
     }
 
-    private function sendRequest(array $config, $method, string $url, $body, $token)
+    private function sendRequest(#[\SensitiveParameter] array $config, $method, string $url, #[\SensitiveParameter] $body, #[\SensitiveParameter] $token)
     {
         $authorization = $config[ 'version' ] === 'BasicAuth'
             ? 'Basic '.base64_encode($config[ 'username' ].':'.$config[ 'password' ])
             : 'Bearer '.$token;
         $options = [ 'headers' => [ 'Authorization' => $authorization ] ];
+        if ($config[ 'version' ] === 'OAuth2' && self::oauthGrant($config) === 'client_credentials') {
+            [ $baseUrl, $transport ] = ClientCredentialsTokens::transport($config);
+            if (!str_starts_with($url, $baseUrl.'/api/')) {
+                throw new InvalidArgumentException('Mautic Client Credentials requests must use the configured API base URL.');
+            }
+            $options += $transport;
+        }
         if (!empty($body)) {
             $options[ 'form_params' ] = $body;
         }
@@ -65,9 +115,19 @@ class MauticFactory
         try {
             $response = (new Client())->request($method, $url, $options);
 
+            if (isset($transport) && $response->getStatusCode() >= 300) {
+                return $response->getStatusCode();
+            }
+
             return json_decode($response->getBody(), true);
         } catch (ClientException $e) {
             return $e->getResponse()->getStatusCode();
+        } catch (GuzzleException $e) {
+            if (isset($transport)) {
+                throw new MauticException('Mautic Client Credentials API request failed.');
+            }
+
+            throw $e;
         }
     }
 
@@ -92,6 +152,10 @@ class MauticFactory
 
     public function renew(array $config): MauticConsumer|array|null
     {
+        if (($config[ 'version' ] ?? null) === 'OAuth2' && self::oauthGrant($config) === 'client_credentials') {
+            throw new InvalidArgumentException('Use request() or requestOn() with Mautic Client Credentials.');
+        }
+
         return $this->withTokenLock($config, function () use ($config) {
             $consumer = $this->latestToken($config);
             if (!$consumer || !$this->checkExpirationTime($consumer->expires)) {
@@ -185,6 +249,9 @@ class MauticFactory
 
     protected function getConfig(array $config)
     {
+        if (($config[ 'version' ] ?? null) === 'OAuth2' && self::oauthGrant($config) === 'client_credentials') {
+            throw new InvalidArgumentException('Use request() or requestOn() with Mautic Client Credentials.');
+        }
         foreach ([ 'baseUrl', 'version', 'clientKey', 'clientSecret', 'callback' ] as $key) {
             if (!is_string($config[ $key ] ?? null) || $config[ $key ] === '') {
                 throw new InvalidArgumentException('The Mautic OAuth connection requires configuration.');

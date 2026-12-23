@@ -1,0 +1,117 @@
+<?php
+
+namespace CostaMateus\Mautic\Authentication;
+
+use GuzzleHttp\Client;
+use GuzzleHttp\ClientInterface;
+use InvalidArgumentException;
+use GuzzleHttp\Exception\GuzzleException;
+use CostaMateus\Mautic\Exceptions\MauticException;
+
+/** @internal */
+class ClientCredentialsTokens
+{
+    private array $tokens = [];
+
+    public function __construct(
+        private readonly ClientInterface $http = new Client(),
+        private readonly ?\Closure $clock = null,
+    ) {}
+
+    public function get(#[\SensitiveParameter] array $config): string
+    {
+        foreach ([ 'name', 'baseUrl', 'clientKey', 'clientSecret' ] as $field) {
+            if (!is_string($config[ $field ] ?? null) || trim($config[ $field ]) === '') {
+                throw new InvalidArgumentException('Mautic Client Credentials requires a connection name, base URL, client ID, and secret.');
+            }
+        }
+        [ $baseUrl, $options ] = self::transport($config);
+        $name = $config[ 'name' ];
+        $identity = hash('sha256', serialize([ $baseUrl, $config[ 'clientKey' ], $config[ 'clientSecret' ], 'client_credentials' ]));
+        $started = $this->now();
+        $entry = $this->tokens[ $name ] ?? null;
+        if ($entry && $entry[ 'identity' ] === $identity && $started < $entry[ 'expires' ]) {
+            return $entry[ 'token' ];
+        }
+        unset($this->tokens[ $name ]);
+
+        try {
+            $response = $this->http->request('POST', $baseUrl.'/oauth/v2/token', [
+                'form_params' => [
+                    'grant_type' => 'client_credentials',
+                    'client_id' => $config[ 'clientKey' ],
+                    'client_secret' => $config[ 'clientSecret' ],
+                ],
+                'http_errors' => false,
+            ] + $options);
+        } catch (GuzzleException) {
+            throw new MauticException('Mautic Client Credentials token endpoint could not be reached.');
+        }
+
+        $status = $response->getStatusCode();
+        if ($status < 200 || $status >= 300) {
+            throw new MauticException("Mautic Client Credentials token request failed (HTTP $status).");
+        }
+
+        $data = json_decode((string) $response->getBody(), true);
+        $token = $data[ 'access_token' ] ?? null;
+        $type = $data[ 'token_type' ] ?? null;
+        $lifetime = $data[ 'expires_in' ] ?? null;
+        if (is_string($lifetime) && ctype_digit($lifetime)) {
+            $lifetime = filter_var($lifetime, FILTER_VALIDATE_INT);
+        }
+        if (!is_string($token) || !preg_match('~^[A-Za-z0-9._+/\~-]+=*$~D', $token)
+            || !is_string($type) || strcasecmp($type, 'Bearer') !== 0
+            || !is_int($lifetime) || $lifetime < 1 || isset($data[ 'error' ])) {
+            throw new MauticException('Mautic returned an invalid Client Credentials token response.');
+        }
+
+        $expires = $started + $lifetime - min(30.0, $lifetime / 10);
+        if ($this->now() >= $expires) {
+            throw new MauticException('Mautic returned a Client Credentials token with insufficient remaining lifetime.');
+        }
+        $this->tokens[ $name ] = [ 'identity' => $identity, 'expires' => $expires, 'token' => $token ];
+
+        return $token;
+    }
+
+    public function forget(string $name, #[\SensitiveParameter] ?string $token = null): void
+    {
+        if ($token === null || ($this->tokens[ $name ][ 'token' ] ?? null) === $token) {
+            unset($this->tokens[ $name ]);
+        }
+    }
+
+    /** @return array{string, array<string, mixed>} */
+    public static function transport(#[\SensitiveParameter] array $config): array
+    {
+        $baseUrl = rtrim(is_string($config[ 'baseUrl' ] ?? null) ? $config[ 'baseUrl' ] : '', '/');
+        $url = parse_url($baseUrl);
+        if (!filter_var($baseUrl, FILTER_VALIDATE_URL)
+            || !in_array(strtolower($url[ 'scheme' ] ?? ''), [ 'http', 'https' ], true)
+            || isset($url[ 'user' ]) || isset($url[ 'query' ]) || isset($url[ 'fragment' ])) {
+            throw new InvalidArgumentException('Mautic Client Credentials requires an HTTP(S) base URL without credentials, a query, or a fragment.');
+        }
+
+        $allowInsecureHttp = array_key_exists('allow_insecure_http', $config) ? $config[ 'allow_insecure_http' ] : false;
+        if (!is_bool($allowInsecureHttp)) {
+            throw new InvalidArgumentException('Mautic allow_insecure_http must be a boolean.');
+        }
+        if (strtolower($url[ 'scheme' ]) === 'http'
+            && (!$allowInsecureHttp || !in_array($url[ 'host' ], [ '127.0.0.1', '[::1]' ], true))) {
+            throw new InvalidArgumentException('Mautic Client Credentials requires HTTPS. Plain HTTP is opt-in for literal loopback addresses only.');
+        }
+
+        $options = [ 'allow_redirects' => false, 'verify' => true, 'connect_timeout' => 5, 'timeout' => 10 ];
+        if (strtolower($url[ 'scheme' ]) === 'http') {
+            $options[ 'proxy' ] = '';
+        }
+
+        return [ $baseUrl, $options ];
+    }
+
+    private function now(): float
+    {
+        return $this->clock ? ($this->clock)() : hrtime(true) / 1e9;
+    }
+}

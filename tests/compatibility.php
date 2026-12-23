@@ -3,6 +3,40 @@
 // One file doubles as a local HTTP server; no Mautic credentials or external calls.
 if (PHP_SAPI === 'cli-server') {
     header('Content-Type: application/json');
+    if (preg_match('#^/service-[ab]/oauth/v2/token$#', $_SERVER[ 'REQUEST_URI' ])) {
+        $id = $_POST[ 'client_id' ] ?? '';
+        if ($_SERVER[ 'REQUEST_METHOD' ] !== 'POST'
+            || !str_starts_with($_SERVER[ 'CONTENT_TYPE' ] ?? '', 'application/x-www-form-urlencoded')
+            || $_POST !== [ 'grant_type' => 'client_credentials', 'client_id' => $id, 'client_secret' => 'fixture-'.$id ]) {
+            http_response_code(400);
+            echo '{"error":"invalid_client"}';
+        } else {
+            echo json_encode([ 'access_token' => $id.'-'.bin2hex(random_bytes(8)), 'expires_in' => 120, 'token_type' => 'Bearer' ]);
+        }
+
+        return;
+    }
+
+    if ($_SERVER[ 'REQUEST_URI' ] === '/service-a/api/upstream-error') {
+        http_response_code(503);
+        echo '{"error":"fixture-private-body"}';
+
+        return;
+    }
+
+    if ($_SERVER[ 'REQUEST_URI' ] === '/service-a/api/redirect') {
+        header('Location: http://127.0.0.1:1/unauthorized-origin', true, 307);
+
+        return;
+    }
+
+    if (preg_match('#^/service-[ab]/api/(unauthorized|forbidden)$#', $_SERVER[ 'REQUEST_URI' ], $match)) {
+        http_response_code($match[ 1 ] === 'unauthorized' ? 401 : 403);
+        echo '{}';
+
+        return;
+    }
+
     if ($_SERVER[ 'REQUEST_URI' ] === '/secondary/oauth/v2/token') {
         $input = $_POST ?: json_decode(file_get_contents('php://input'), true);
         if (($input[ 'client_id' ] ?? '') !== 'second-key' || ($input[ 'client_secret' ] ?? '') !== 'second-secret'
@@ -80,7 +114,7 @@ $socket = stream_socket_server('tcp://127.0.0.1:0', $errno, $error);
 check($socket !== false, $error);
 $address = stream_socket_get_name($socket, false);
 fclose($socket);
-$process = proc_open([ PHP_BINARY, '-S', $address, __FILE__ ], [ 0 => [ 'pipe', 'r' ], 1 => [ 'pipe', 'w' ], 2 => [ 'pipe', 'w' ] ], $pipes);
+$process = proc_open([ PHP_BINARY, '-S', $address, __FILE__ ], [ 0 => [ 'pipe', 'r' ], 1 => [ 'pipe', 'w' ], 2 => [ 'file', PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null', 'w' ] ], $pipes);
 check(is_resource($process), 'Cannot start local HTTP server');
 $cachePath = sys_get_temp_dir().'/mautic-test-'.bin2hex(random_bytes(16));
 try {
@@ -442,6 +476,205 @@ try {
         check(MauticConsumer::count() === $count && MauticConsumer::where('access_token', 'unknown')->exists(),
             'Rollback removed token data');
     };
+
+    $tests[ 'Client Credentials requests isolate in-memory tokens and need no OAuth table' ] = static function () use ($app, $address) {
+        $manager = new Mautic($app[ 'config' ], new class extends MauticFactory {
+            public array $calls = [];
+
+            public function callConnection(array $config, $method, $endpoint, $body, $token)
+            {
+                $this->calls[] = [ $config[ 'name' ], $method, $endpoint ];
+
+                return parent::callConnection($config, $method, $endpoint, $body, $token);
+            }
+        });
+        foreach ([ 'service-a', 'service-b' ] as $name) {
+            config([ "mautic.connections.$name" => [
+                'version' => 'OAuth2', 'grant_type' => 'client_credentials', 'baseUrl' => "http://$address/$name",
+                'allow_insecure_http' => true,
+                'clientKey' => $name, 'clientSecret' => "fixture-$name",
+            ] ]);
+        }
+
+        $session = session_status();
+        Schema::drop('mautic_consumer');
+        $app[ 'config' ]->set('database.default', 'missing-connection');
+        try {
+            $manager->setDefaultConnection('service-a');
+            $a = $manager->request('GET', 'contacts')[ 'authorization' ];
+            $b = $manager->requestOn('service-b', 'GET', 'contacts')[ 'authorization' ];
+            check(str_starts_with($a, 'Bearer service-a-') && str_starts_with($b, 'Bearer service-b-'), 'Credentials or bearer tokens crossed connections');
+            check($manager->request('GET', 'contacts')[ 'authorization' ] === $a && $manager->getDefaultConnection() === 'service-a',
+                'Named request altered the default or the valid token was not reused');
+            check($manager->requestOn('basic', 'GET', 'contacts')[ 'authorization' ] === 'Basic '.base64_encode('user:pass'), 'Basic failed alongside Client Credentials');
+            try {
+                $manager->getFactory()->callConnection($manager->getConnectionConfig('service-a'),
+                    'GET', 'upstream-error', null, 'fixture-bearer');
+                throw new RuntimeException('Direct bearer request accepted a 503');
+            } catch (\CostaMateus\Mautic\Exceptions\MauticException $error) {
+                check(!str_contains($error->getMessage(), 'fixture-private-body') && $error->getPrevious() === null,
+                    'Direct bearer request leaked the upstream error');
+            }
+            check($manager->requestOn('service-a', 'POST', 'redirect') === 307, 'API request followed a redirect');
+            check($manager->requestOn('service-a', 'POST', 'forbidden') === 403
+                && $manager->request('GET', 'contacts')[ 'authorization' ] === $a, 'A 403 evicted a valid token');
+            check($manager->requestOn('service-a', 'POST', 'unauthorized') === 401
+                && $manager->request('GET', 'contacts')[ 'authorization' ] !== $a, 'A 401 did not invalidate the entry for the next call');
+            check(count(array_filter($manager->getFactory()->calls, static fn (array $call) => $call === [ 'service-a', 'POST', 'unauthorized' ])) === 1,
+                'The rejected write was replayed');
+            check($manager->requestOn('service-b', 'GET', 'contacts')[ 'authorization' ] === $b, 'A 401 affected another connection');
+            check(registration($app, '/mautic/application/register?connection=service-a')->getStatusCode() === 200,
+                'A service connection tried to authorize interactively');
+            try {
+                $manager->connection('service-a');
+                throw new RuntimeException('Legacy connection() accepted a service connection');
+            } catch (InvalidArgumentException) {
+            }
+            check(session_status() === $session && !Schema::connection('sqlite')->hasTable('mautic_consumer'), 'Client Credentials used session or OAuth storage');
+        } finally {
+            $app[ 'config' ]->set('database.default', 'sqlite');
+            $manager->setDefaultConnection('main');
+        }
+    };
+
+
+    $tests[ 'Client Credentials scopes token reuse, credential changes and short expiry' ] = static function () {
+        $now = 10.0;
+        $history = [];
+        $responses = [];
+        foreach (range(1, 7) as $id) {
+            $responses[] = new \GuzzleHttp\Psr7\Response(200, [], json_encode([
+                'access_token' => "fixture-$id", 'token_type' => 'bearer', 'expires_in' => 2, 'scope' => 'contacts',
+            ]));
+        }
+        $stack = \GuzzleHttp\HandlerStack::create(new \GuzzleHttp\Handler\MockHandler($responses));
+        $stack->push(\GuzzleHttp\Middleware::history($history));
+        $tokens = new \CostaMateus\Mautic\Authentication\ClientCredentialsTokens(new \GuzzleHttp\Client([ 'handler' => $stack ]),
+            static function () use (&$now): float { return $now; });
+        $a = [ 'name' => 'a', 'baseUrl' => 'https://example.test/a/', 'clientKey' => 'fixture-a', 'clientSecret' => 'fixture-secret' ];
+        $b = array_replace($a, [ 'name' => 'b', 'clientKey' => 'fixture-b' ]);
+        check($tokens->get($a) === 'fixture-1', 'Initial token missing');
+        $now = 10.5;
+        check($tokens->get($b) === 'fixture-2' && $tokens->get($a) === 'fixture-1', 'Entries sharing a URL were mixed');
+        $now = 11.8;
+        check($tokens->get($a) === 'fixture-3' && $tokens->get($b) === 'fixture-2', 'Expiry margin did not affect only the expiring connection');
+        $a[ 'clientSecret' ] = 'rotated-fixture-secret';
+        check($tokens->get($a) === 'fixture-4', 'A rotated secret reused the old entry');
+        $a[ 'baseUrl' ] = 'https://example.test/b';
+        check($tokens->get($a) === 'fixture-5', 'A changed URL reused the old entry');
+        $a[ 'clientKey' ] = 'fixture-new-id';
+        check($tokens->get($a) === 'fixture-6', 'A changed client ID reused the old entry');
+        $independent = new \CostaMateus\Mautic\Authentication\ClientCredentialsTokens(new \GuzzleHttp\Client([ 'handler' => $stack ]));
+        check($independent->get($a) === 'fixture-7', 'Independent providers shared memory');
+        $request = $history[ 3 ][ 'request' ];
+        parse_str((string) $request->getBody(), $form);
+        check($request->getMethod() === 'POST' && (string) $request->getUri() === 'https://example.test/a/oauth/v2/token'
+            && $form === [ 'grant_type' => 'client_credentials', 'client_id' => 'fixture-a', 'client_secret' => 'rotated-fixture-secret' ],
+            'Token request used the wrong method, origin, or fields');
+        check($history[ 3 ][ 'options' ][ 'allow_redirects' ] === false && $history[ 3 ][ 'options' ][ 'verify' ] === true,
+            'Credential transport weakened redirect or TLS policy');
+    };
+
+    $tests[ 'Client Credentials rejects unsafe configuration and sanitizes token endpoint failures' ] = static function () {
+        $valid = [ 'name' => 'a', 'baseUrl' => 'https://example.test', 'clientKey' => 'fixture-a', 'clientSecret' => 'fixture-secret' ];
+        $request = new \GuzzleHttp\Psr7\Request('POST', 'https://example.test/oauth/v2/token');
+        $response = static fn ($body, int $status = 200) => new \GuzzleHttp\Psr7\Response($status, [], $body);
+        $stack = \GuzzleHttp\HandlerStack::create(new \GuzzleHttp\Handler\MockHandler([
+            $response('{"token_type":"Bearer","expires_in":60}'),
+            $response('{"access_token":"","token_type":"Bearer","expires_in":60}'),
+            $response('{"access_token":"fixture","token_type":"unsupported","expires_in":60}'),
+            $response('{"access_token":"fixture","token_type":"Bearer","expires_in":-1}'),
+            $response('{"access_token":"fixture","token_type":"Bearer","expires_in":1.2}'),
+            $response('{"access_token":"fixture","token_type":"Bearer","expires_in":true}'),
+            $response('{"access_token":"fixture","token_type":"Bearer","expires_in":0}'),
+            $response('{"error":"invalid_client","detail":"fixture-secret"}', 400),
+            $response('fixture-secret', 502),
+            $response('fixture-secret', 307),
+            $response('not-json fixture-secret'),
+            new \GuzzleHttp\Exception\ConnectException('fixture-secret: connection refused', $request),
+            new \GuzzleHttp\Exception\ConnectException('fixture-secret: timeout', $request),
+            $response('{"access_token":"fixture-recovered","token_type":"Bearer","expires_in":60}'),
+        ]));
+        $tokens = new \CostaMateus\Mautic\Authentication\ClientCredentialsTokens(new \GuzzleHttp\Client([ 'handler' => $stack ]));
+        foreach ([ 'clientKey' => '', 'clientSecret' => null, 'baseUrl' => 'https://example.test?secret=fixture' ] as $key => $value) {
+            try {
+                $tokens->get(array_replace($valid, [ $key => $value ]));
+                throw new RuntimeException('Invalid configuration reached the token endpoint');
+            } catch (InvalidArgumentException) {
+            }
+        }
+        foreach (range(1, 13) as $attempt) {
+            try {
+                $tokens->get($valid);
+                throw new RuntimeException("Invalid token response accepted at attempt $attempt");
+            } catch (\CostaMateus\Mautic\Exceptions\MauticException $e) {
+                check(!str_contains($e->getMessage(), 'fixture-secret') && $e->getPrevious() === null, 'Authentication failure leaked upstream details');
+            }
+        }
+        check($tokens->get($valid) === 'fixture-recovered', 'Failure poisoned subsequent attempts');
+        check(MauticFactory::oauthGrant([]) === 'authorization_code'
+            && MauticFactory::oauthGrant([ 'grant_type' => 'authorization_code' ]) === 'authorization_code', 'Published legacy settings changed grants');
+        try {
+            MauticFactory::oauthGrant([ 'grant_type' => 'unknown' ]);
+            throw new RuntimeException('Unknown grant was accepted');
+        } catch (InvalidArgumentException) {
+        }
+    };
+
+
+    $tests[ 'Client Credentials requires HTTPS or explicit unproxied literal loopback and rejects redirects' ] = static function () {
+        $history = [];
+        $stack = \GuzzleHttp\HandlerStack::create(new \GuzzleHttp\Handler\MockHandler([
+            new \GuzzleHttp\Psr7\Response(200, [], '{"access_token":"fixture","token_type":"Bearer","expires_in":60}'),
+            new \GuzzleHttp\Psr7\Response(307, [ 'Location' => 'http://127.0.0.1/other' ]),
+            new \GuzzleHttp\Psr7\Response(302, [ 'Location' => 'https://other.example.test/other' ]),
+        ]));
+        $stack->push(\GuzzleHttp\Middleware::history($history));
+        $tokens = new \CostaMateus\Mautic\Authentication\ClientCredentialsTokens(
+            new \GuzzleHttp\Client([ 'handler' => $stack, 'verify' => false, 'proxy' => 'http://example.test:8888' ])
+        );
+        $config = [ 'name' => 'fixture', 'baseUrl' => 'http://127.0.0.1', 'clientKey' => 'fixture', 'clientSecret' => 'fixture-secret' ];
+        foreach ([
+            $config,
+            array_replace($config, [ 'allow_insecure_http' => 'true' ]),
+            array_replace($config, [ 'baseUrl' => 'http://localhost', 'allow_insecure_http' => true ]),
+            array_replace($config, [ 'baseUrl' => 'http://example.test', 'allow_insecure_http' => true ]),
+            array_replace($config, [ 'baseUrl' => 'ftp://example.test' ]),
+            array_replace($config, [ 'baseUrl' => 'https:/invalid' ]),
+        ] as $invalid) {
+            try {
+                $tokens->get($invalid);
+                throw new RuntimeException('Unsafe endpoint was accepted');
+            } catch (InvalidArgumentException) {
+            }
+        }
+        check(count($history) === 0, 'Invalid configuration contacted the token endpoint');
+        $allowed = $config + [ 'allow_insecure_http' => true ];
+        check($tokens->get($allowed) === 'fixture' && $history[ 0 ][ 'options' ][ 'proxy' ] === '',
+            'An opted-in literal loopback request used a proxy');
+        $factory = new MauticFactory();
+        try {
+            $factory->callConnection($config + [ 'version' => 'OAuth2', 'grant_type' => 'client_credentials' ],
+                'GET', 'contacts', null, 'fixture');
+            throw new RuntimeException('Direct bearer request bypassed the transport policy');
+        } catch (InvalidArgumentException) {
+        }
+        $https = array_replace($config, [ 'baseUrl' => 'https://example.test' ]);
+        foreach ([ 307, 302 ] as $status) {
+            try {
+                $tokens->get($https);
+                throw new RuntimeException('Redirect accepted for token request');
+            } catch (\CostaMateus\Mautic\Exceptions\MauticException $error) {
+                check(str_contains($error->getMessage(), "HTTP $status"), 'Unexpected redirect result');
+            }
+        }
+        check(count($history) === 3, 'Token request followed an unauthorized redirect');
+        foreach (array_slice($history, 1) as $entry) {
+            check((string) $entry[ 'request' ]->getUri() === 'https://example.test/oauth/v2/token'
+                && $entry[ 'options' ][ 'verify' ] === true, 'HTTPS destination or certificate verification changed');
+        }
+    };
+
 
     $results = [];
     $failures = 0;

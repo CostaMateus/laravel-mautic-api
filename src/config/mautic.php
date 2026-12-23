@@ -44,6 +44,14 @@ return [
             "clientSecret" => env( "MAUTIC_SECRET_KEY" ),
             "callback" => env( "MAUTIC_CALLBACK" ),
         ],
+        "service" => [
+            "version" => "OAuth2",
+            "grant_type" => "client_credentials",
+            "allow_insecure_http" => false,
+            "baseUrl" => env( "MAUTIC_SERVICE_BASE_URL" ),
+            "clientKey" => env( "MAUTIC_SERVICE_PUBLIC_KEY" ),
+            "clientSecret" => env( "MAUTIC_SERVICE_SECRET_KEY" ),
+        ],
         "basic" => [
             "version" => "BasicAuth",
             "baseUrl" => env( "MAUTIC_BASE_URL" ),
