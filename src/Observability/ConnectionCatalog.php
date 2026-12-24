@@ -57,7 +57,7 @@ final class ConnectionCatalog implements ConnectionCatalogInterface
             $version = $connection[ 'version' ] ?? null;
             $method = match ($version) {
                 'BasicAuth' => AuthenticationMethod::Basic,
-                'OAuth2' => match ($connection[ 'grant_type' ] ?? 'authorization_code') {
+                'OAuth2' => match (array_key_exists('grant_type', $connection) ? $connection[ 'grant_type' ] : 'authorization_code') {
                     'authorization_code' => AuthenticationMethod::AuthorizationCode,
                     'client_credentials' => AuthenticationMethod::ClientCredentials,
                     default => AuthenticationMethod::Unknown,

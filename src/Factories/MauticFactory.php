@@ -443,7 +443,11 @@ class MauticFactory
                 new TransportOptions(connectTimeout: 5, timeout: 10, allowRedirects: false),
             );
         } catch (ClientException $e) {
-            $status = $e->getResponse()->getStatusCode();
+            try {
+                $status = $e->getResponse()->getStatusCode();
+            } catch (\Throwable) {
+                // Preserve the original token exchange behavior if metadata is unavailable.
+            }
             $error = json_decode($e->getResponse()->getBody(), true);
 
             return is_array($error) ? $error : null;
@@ -451,13 +455,13 @@ class MauticFactory
             throw new MauticException('Mautic token exchange did not complete.');
         }
 
-        $status = $response->getStatusCode();
         $data = json_decode($response->getBody(), true);
         $now = time();
         $lifetime = filter_var($data[ 'expires_in' ] ?? null, FILTER_VALIDATE_INT, [
             'options' => [ 'min_range' => 1, 'max_range' => PHP_INT_MAX - $now ],
         ]);
-        if ($response->getStatusCode() >= 300 || $lifetime === false
+        $status = $response->getStatusCode();
+        if ($status >= 300 || $lifetime === false
             || !is_string($data[ 'access_token' ] ?? null) || $data[ 'access_token' ] === ''
             || !is_string($data[ 'refresh_token' ] ?? null) || $data[ 'refresh_token' ] === ''
             || !is_string($data[ 'token_type' ] ?? null) || strcasecmp($data[ 'token_type' ], 'bearer') !== 0) {

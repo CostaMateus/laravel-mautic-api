@@ -104,7 +104,7 @@ final class ObservationRuntime
         try {
             $response = $send();
             try {
-                $status = $response->getStatusCode();
+                $status = self::validStatus($response->getStatusCode());
                 $category = self::statusCategory($status);
                 $outcome = $category !== null ? Outcome::Failure : ($status >= 200 && $status < 300 ? Outcome::Success : Outcome::Unknown);
             } catch (\Throwable) {
@@ -151,7 +151,7 @@ final class ObservationRuntime
                 return;
             }
             $event = new AuthenticationCompleted($descriptor, $scope?->id, Source::Real,
-                self::elapsed($started), $action, $outcome, $status,
+                self::elapsed($started), $action, $outcome, self::validStatus($status),
                 $category ?? ($outcome === Outcome::Failure ? self::statusCategory($status) ?? ErrorCategory::Authentication : null));
             if ($scope === null) {
                 $this->dispatcher->dispatch($event);
@@ -181,15 +181,20 @@ final class ObservationRuntime
     {
         try {
             if ($error instanceof RequestException) {
-                return $error->getResponse()?->getStatusCode();
+                return self::validStatus($error->getResponse()?->getStatusCode());
             }
             if ($error instanceof Errors\MauticException) {
-                return $error->getStatusCode();
+                return self::validStatus($error->getStatusCode());
             }
         } catch (\Throwable) {
             // A custom exception may not supply usable metadata.
         }
         return null;
+    }
+
+    private static function validStatus(?int $status): ?int
+    {
+        return $status !== null && $status >= 100 && $status <= 599 ? $status : null;
     }
 
     private static function statusCategory(?int $status): ?ErrorCategory
@@ -212,9 +217,13 @@ final class ObservationRuntime
         if ($status !== null) {
             return $status;
         }
-        if (($error instanceof ConnectException || $error instanceof RequestException)
-            && ($error->getHandlerContext()[ 'errno' ] ?? null) === 28) {
-            return ErrorCategory::Timeout;
+        try {
+            if (($error instanceof ConnectException || $error instanceof RequestException)
+                && ($error->getHandlerContext()[ 'errno' ] ?? null) === 28) {
+                return ErrorCategory::Timeout;
+            }
+        } catch (\Throwable) {
+            // Do not allow custom exception metadata to replace the original exception.
         }
 
         return match (true) {
