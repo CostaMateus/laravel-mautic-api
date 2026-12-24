@@ -1680,6 +1680,68 @@ try {
         }
     };
 
+    $tests[ 'observability catalog exposes only explicitly approved connection aliases' ] = static function () use ($app): void {
+        $config = $app[ 'config' ];
+        $original = $config->get('mautic');
+        try {
+            $config->set('mautic', [
+                'default' => 'private-name',
+                'connections' => [
+                    'private-name' => [
+                        'version' => 'BasicAuth',
+                        'username' => 'CANARY-username',
+                        'password' => 'CANARY-password',
+                        'baseUrl' => 'https://CANARY-host.invalid',
+                    ],
+                    'service' => [
+                        'version' => 'OAuth2',
+                        'grant_type' => 'client_credentials',
+                        'clientKey' => 'CANARY-client',
+                        'clientSecret' => 'CANARY-secret',
+                    ],
+                    'hidden' => [ 'version' => 'OAuth2' ],
+                    'duplicate-a' => [ 'version' => 'OAuth2' ],
+                    'duplicate-b' => [ 'version' => 'BasicAuth' ],
+                    'invalid' => [ 'version' => 'OAuth2' ],
+                ],
+                'observability' => [
+                    'enabled' => false,
+                    'connections' => [
+                        'private-name' => 'primary',
+                        'service' => 'automation',
+                        'duplicate-a' => 'duplicate',
+                        'duplicate-b' => 'duplicate',
+                        'invalid' => 'bad/alias',
+                    ],
+                ],
+            ]);
+            $catalog = $app->make(\CostaMateus\Mautic\Observability\Contracts\ConnectionCatalogInterface::class);
+            check($catalog->connections() === [], 'Disabled observability disclosed connections');
+            $config->set('mautic.observability.enabled', true);
+            $descriptors = $catalog->connections();
+            check(count($descriptors) === 2, 'Invalid, unmapped or duplicate aliases were exposed');
+            $byId = [];
+            foreach ($descriptors as $descriptor) {
+                $item = json_decode(json_encode($descriptor, JSON_THROW_ON_ERROR), true, flags: JSON_THROW_ON_ERROR);
+                $byId[$item[ 'connection_id' ]] = $item;
+            }
+            check($byId[ 'primary' ] === [
+                'connection_id' => 'primary',
+                'authentication_method' => 'basic',
+                'is_default' => true,
+            ], 'Basic connection descriptor leaked or misclassified fields');
+            check($byId[ 'automation' ] === [
+                'connection_id' => 'automation',
+                'authentication_method' => 'client_credentials',
+                'is_default' => false,
+            ], 'Client Credentials descriptor leaked or misclassified fields');
+            check(!str_contains(serialize($descriptors), 'CANARY') && !str_contains(serialize($descriptors), 'private-name'),
+                'Secret or raw connection name escaped the catalog');
+        } finally {
+            $config->set('mautic', $original);
+        }
+    };
+
     $results = [];
     $failures = 0;
     foreach ($tests as $name => $test) {
