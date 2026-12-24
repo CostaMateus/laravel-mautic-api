@@ -119,7 +119,7 @@ class Mautic extends AbstractManager
      *
      * @return void
      */
-    public function __construct( Repository $config, MauticFactory $factory, private ?\CostaMateus\Mautic\Http\AdvancedHttp $advanced = null )
+    public function __construct( Repository $config, MauticFactory $factory, private ?\CostaMateus\Mautic\Http\AdvancedHttp $advanced = null, private ?Observability\ObservationRuntime $observability = null )
     {
         parent::__construct( $config );
 
@@ -153,7 +153,10 @@ class Mautic extends AbstractManager
 
     public function requestOn(string $connection, ?string $method = null, ?string $endpoints = null, ?array $body = null)
     {
-        return $this->dispatchRequest($connection, $this->getConnectionConfig($connection), $method, $endpoints, $body);
+        $operation = fn () => $this->dispatchRequest($connection, $this->getConnectionConfig($connection), $method, $endpoints, $body);
+        return $this->observability === null ? $operation()
+            : $this->observability->run($connection, Observability\Enums\OperationType::Legacy,
+                Observability\Enums\Resource::Generic, $method, $this->requestFake !== null, $operation);
     }
 
     private function dispatchRequest(string $connection, #[\SensitiveParameter] array $config, ?string $method, ?string $endpoints,
@@ -165,10 +168,11 @@ class Mautic extends AbstractManager
             $clientCredentials = ($config[ 'version' ] ?? null) === 'OAuth2'
                 && MauticFactory::oauthGrant($config) === 'client_credentials';
             try {
-                $response = $fake->run(fn () => $this->simulatedResponse($fake, $connection,
+                $send = fn () => $fake->run(fn () => $this->simulatedResponse($fake, $connection,
                     new Request(strtoupper($method ?? 'GET'), 'https://mautic.invalid',
                         $body === null ? [] : [ 'Content-Type' => 'application/x-www-form-urlencoded' ]),
                     $endpoints ?? '', $body, $body === null ? 'none' : 'form', bin2hex(random_bytes(12)), 1));
+                $response = $this->observability === null ? $send() : $this->observability->attempt($send);
             } catch (GuzzleException $failure) {
                 if (!$typed && $clientCredentials) {
                     throw new MauticException('Mautic Client Credentials API request failed.');
@@ -186,7 +190,11 @@ class Mautic extends AbstractManager
                 if (($clientCredentials && $status >= 300) || ($status >= 400 && $status < 500)) {
                     return $status;
                 }
-                return json_decode((string) $response->getBody(), true);
+                $decoded = json_decode((string) $response->getBody(), true);
+                if (json_last_error() !== JSON_ERROR_NONE) {
+                    $this->observability?->invalidResponse();
+                }
+                return $decoded;
             } finally {
                 $response->getBody()->close();
             }
@@ -208,6 +216,9 @@ class Mautic extends AbstractManager
         $consumer = $this->factory->latestToken($config);
         if ($consumer && $this->factory->checkExpirationTime($consumer->expires)) {
             $consumer = $this->factory->renew($config);
+        } elseif ($consumer instanceof MauticConsumer) {
+            $this->observability?->authentication($connection, Observability\Enums\AuthenticationAction::TokenReused,
+                Observability\Enums\Outcome::Success, null, null, hrtime(true));
         }
         if (!$consumer instanceof MauticConsumer) {
             if (($config[ '_mautic_response' ] ?? null) === ResponseInterface::class) {
@@ -233,7 +244,10 @@ class Mautic extends AbstractManager
     /** @internal */
     public function httpFor(string $connection): \CostaMateus\Mautic\Http\PendingRequest
     {
-        return new \CostaMateus\Mautic\Http\PendingRequest($connection, $this->advancedHttp(...));
+        return new \CostaMateus\Mautic\Http\PendingRequest($connection, $this->advancedHttp(...), observe:
+            fn (Observability\Enums\OperationType $type, string $method, callable $operation) =>
+                $this->observability === null ? $operation() : $this->observability->run($connection, $type,
+                    Observability\Enums\Resource::Generic, $method, $this->requestFake !== null, $operation));
     }
 
     private function advancedHttp(string $connection, string $method, #[\SensitiveParameter] string $endpoint,
@@ -323,19 +337,20 @@ class Mautic extends AbstractManager
                 static fn (int $minimum, int $maximum) => $maximum,
                 static fn () => $wallTime,
             );
-            $response = $executor->send($transport, $request, $settings, $proxy, $connection, $endpoint);
+            $response = $executor->send($transport, $request, $settings, $proxy, $connection, $endpoint, $this->observability);
             return $download === null
                 ? $executor->response($response, $connection, $method, $endpoint, $settings[ 'max_response_bytes' ])
                 : $executor->completeDownload($response, $download, $connection, $endpoint);
         }
         $config[ '_mautic_response' ] = ResponseInterface::class;
+        $observation = $this->observability;
         try {
             $response = $this->dispatchRequest($connection, $config, $method, $endpoint, null,
-                static function (#[\SensitiveParameter] ?string $token) use ($executor, $transport, $request, $config, $settings, $proxy, $connection, $endpoint) {
+                static function (#[\SensitiveParameter] ?string $token) use ($executor, $transport, $request, $config, $settings, $proxy, $connection, $endpoint, $observation) {
                     $authorization = $token === null
                         ? 'Basic '.base64_encode($config[ 'username' ].':'.$config[ 'password' ])
                         : 'Bearer '.$token;
-                    return $executor->send($transport, $request->withHeader('Authorization', $authorization), $settings, $proxy, $connection, $endpoint);
+                    return $executor->send($transport, $request->withHeader('Authorization', $authorization), $settings, $proxy, $connection, $endpoint, $observation);
                 });
         } catch (Errors\ConfigurationException|Errors\TransportException|Errors\ResponseSizeExceededException|Errors\AuthenticationException|Errors\AuthorizationException|Errors\FileTransferException $error) {
             throw $error;
@@ -366,6 +381,15 @@ class Mautic extends AbstractManager
     public function emails(): Emails
     {
         return $this->on($this->getDefaultConnection())->emails();
+    }
+
+    /** @internal */
+    public function observeResourceOperation(string $connection, string $resource, string $method, #[\SensitiveParameter] callable $operation): mixed
+    {
+        return $this->observability === null ? $operation()
+            : $this->observability->run($connection, Observability\Enums\OperationType::TypedResource,
+                Observability\Enums\Resource::tryFrom($resource) ?? Observability\Enums\Resource::Generic,
+                $method, $this->requestFake !== null, $operation);
     }
 
     /** @internal */
@@ -402,6 +426,7 @@ class Mautic extends AbstractManager
         }
 
         $status = $response->getStatusCode();
+        $this->observability?->responseStatus($status);
         $payload = (string) $response->getBody();
         $raw = json_decode($payload, true);
         if (!in_array($status, $expected, true) || (is_array($raw) && !empty($raw[ 'errors' ]))) {

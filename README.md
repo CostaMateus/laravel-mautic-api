@@ -805,3 +805,7 @@ composer audit
 
 The compatibility check uses an in-memory SQLite database and a local HTTP server.
 It requires `pdo_sqlite`, `proc_open` and an available loopback port, and never contacts a real Mautic server.
+
+## Optional observability
+
+The package provides an opt-in, sanitized observation interface and connection catalog. See [Observability](docs/observability.md) for configuration, event schemas, observer registration and delivery limitations.

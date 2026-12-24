@@ -579,11 +579,16 @@ try {
 
     $tests[ 'replacement transport receives Authorization Code renewal under the existing token scope' ] = static function () use ($app) {
         $history = [];
+        $originalObservation = config('mautic.observability');
+        config([ 'mautic.observability' => [ 'enabled' => true, 'connections' => [ 'transport_fixture' => 'oauth-fixture' ] ] ]);
+        $dispatcher = new \CostaMateus\Mautic\Observability\ObserverDispatcher($app, $app[ 'config' ]);
+        $runtime = new \CostaMateus\Mautic\Observability\ObservationRuntime(new \CostaMateus\Mautic\Observability\ConnectionCatalog($app[ 'config' ]), $dispatcher, $app[ 'config' ]);
         $stack = \GuzzleHttp\HandlerStack::create(new \GuzzleHttp\Handler\MockHandler([
             new \GuzzleHttp\Psr7\Response(200, [], '{"access_token":"replacement","refresh_token":"rotated","token_type":"Bearer","expires_in":3600}'),
+            new \GuzzleHttp\Psr7\Response(200, [], '{"access_token":"CANARY-access","refresh_token":"CANARY-refresh","token_type":"Bearer","expires_in":3600}'),
         ]));
         $stack->push(\GuzzleHttp\Middleware::history($history));
-        $factory = new MauticFactory(new \CostaMateus\Mautic\Http\Transport\GuzzleTransport(new \GuzzleHttp\Client([ 'handler' => $stack ])));
+        $factory = new MauticFactory(new \CostaMateus\Mautic\Http\Transport\GuzzleTransport(new \GuzzleHttp\Client([ 'handler' => $stack ])), $runtime);
         $connection = config('mautic.connections.main');
         config([ 'mautic.connections.transport_fixture' => $connection ]);
         $token = MauticConsumer::create([
@@ -592,20 +597,62 @@ try {
         try {
             check($factory->associateLegacyToken($token->id, 'transport_fixture'), 'Could not scope the fixture token');
             $config = $app->make('mautic')->getConnectionConfig('transport_fixture');
+            $lockName = 'mautic:token:'.$token->fresh()->connection_identity;
+            $observer = new class($lockName) implements \CostaMateus\Mautic\Observability\Contracts\ObservationObserverInterface {
+                public array $events = [];
+                public bool $outsideLock = true;
+                public function __construct(private string $lockName) {}
+                public function observe(\CostaMateus\Mautic\Observability\Events\OperationCompleted|\CostaMateus\Mautic\Observability\Events\TransportAttemptCompleted|\CostaMateus\Mautic\Observability\Events\AuthenticationCompleted $event): void
+                {
+                    $lock = \Illuminate\Support\Facades\Cache::store(config('mautic.token_lock_store', 'file'))->lock($this->lockName, 60);
+                    if (!$lock->get()) {
+                        $this->outsideLock = false;
+                    } else {
+                        $lock->release();
+                    }
+                    $this->events[] = $event;
+                }
+            };
+            $app->instance('test.oauth.observer', $observer);
+            $dispatcher->register('test.oauth.observer');
             $renewed = $factory->renew($config);
             check($renewed instanceof MauticConsumer && $renewed->connection === 'transport_fixture'
                 && $renewed->refresh_token === 'rotated', 'Renewal lost its connection scope');
             $factory->renew($config);
             check(count($history) === 1, 'Renewal dispatched again for a valid token');
+            check(count($observer->events) === 2 && $observer->outsideLock
+                && $observer->events[ 0 ]->authenticationAction === \CostaMateus\Mautic\Observability\Enums\AuthenticationAction::TokenRefreshed
+                && $observer->events[ 0 ]->httpStatus === 200
+                && $observer->events[ 1 ]->authenticationAction === \CostaMateus\Mautic\Observability\Enums\AuthenticationAction::TokenReused
+                && $observer->events[ 1 ]->httpStatus === null
+                && $observer->events[ 0 ]->operationId === null,
+                'OAuth refresh or lock reuse observation was incorrect');
+            check(!str_contains(json_encode($observer->events, JSON_THROW_ON_ERROR), 'refresh-fixture'), 'Refresh token escaped observation');
             $request = $history[ 0 ][ 'request' ];
             parse_str((string) $request->getBody(), $form);
             check($request->getMethod() === 'POST' && str_ends_with($request->getUri()->getPath(), '/oauth/v2/token')
                 && $form[ 'grant_type' ] === 'refresh_token' && $form[ 'refresh_token' ] === 'refresh-fixture'
                 && $history[ 0 ][ 'options' ][ 'allow_redirects' ] === false, 'Authorization Code transport profile changed');
+            $url = $factory->beginAuthorization($config);
+            parse_str(parse_url($url, PHP_URL_QUERY), $parameters);
+            check(count($observer->events) === 3
+                && $observer->events[ 2 ]->authenticationAction === \CostaMateus\Mautic\Observability\Enums\AuthenticationAction::AuthorizationInitiated,
+                'Interactive authorization initiation was not distinguished');
+            try {
+                $factory->completeAuthorization([ 'state' => 'CANARY-invalid', 'code' => 'CANARY-code' ], 'transport_fixture');
+                throw new RuntimeException('Invalid OAuth state was accepted');
+            } catch (\CostaMateus\Mautic\Exceptions\MauticException) {}
+            check(count($observer->events) === 3, 'An invalid callback disclosed a connection');
+            $factory->completeAuthorization([ 'state' => $parameters[ 'state' ], 'code' => 'CANARY-code' ], 'transport_fixture');
+            check(count($observer->events) === 4 && $observer->outsideLock
+                && $observer->events[ 3 ]->authenticationAction === \CostaMateus\Mautic\Observability\Enums\AuthenticationAction::TokenExchange
+                && $observer->events[ 3 ]->httpStatus === 200 && $observer->events[ 3 ]->operationId === null,
+                'Authorization code exchange did not emit a standalone event outside the lock');
+            check(!str_contains(json_encode($observer->events, JSON_THROW_ON_ERROR), 'CANARY'), 'OAuth code or token escaped observation');
         } finally {
             MauticConsumer::where('connection', 'transport_fixture')->delete();
             $token->delete();
-            config([ 'mautic.connections.transport_fixture' => null ]);
+            config([ 'mautic.connections.transport_fixture' => null, 'mautic.observability' => $originalObservation ]);
         }
     };
 
@@ -1080,6 +1127,7 @@ try {
         $isolated->instance('files', new Filesystem());
         $transport = new class implements \CostaMateus\Mautic\Contracts\HttpTransportInterface {
             public array $calls = [];
+            public int $apiStatus = 200;
 
             public function send(\Psr\Http\Message\RequestInterface $request, \CostaMateus\Mautic\Http\TransportOptions $options): \Psr\Http\Message\ResponseInterface
             {
@@ -1088,7 +1136,7 @@ try {
                     ? '{"access_token":"fixture-bearer","token_type":"Bearer","expires_in":3600}'
                     : '{"contact":{"id":1}}';
 
-                return new \GuzzleHttp\Psr7\Response(200, [], $body);
+                return new \GuzzleHttp\Psr7\Response(str_ends_with($request->getUri()->getPath(), '/token') ? 200 : $this->apiStatus, [], $body);
             }
         };
         try {
@@ -1098,11 +1146,34 @@ try {
                 'version' => 'OAuth2', 'grant_type' => 'client_credentials', 'baseUrl' => 'https://example.test/mautic',
                 'clientKey' => 'id', 'clientSecret' => 'fixture-secret',
             ]);
+            $observer = new class implements \CostaMateus\Mautic\Observability\Contracts\ObservationObserverInterface {
+                public array $events = [];
+                public function observe(\CostaMateus\Mautic\Observability\Events\OperationCompleted|\CostaMateus\Mautic\Observability\Events\TransportAttemptCompleted|\CostaMateus\Mautic\Observability\Events\AuthenticationCompleted $event): void
+                {
+                    $this->events[] = $event;
+                }
+            };
+            $isolated[ 'config' ]->set('mautic.observability', [
+                'enabled' => true,
+                'connections' => [ 'service' => 'automation' ],
+            ]);
+            $isolated->instance('test.auth.observer', $observer);
+            $isolated->make(\CostaMateus\Mautic\Observability\ObserverDispatcher::class)->register('test.auth.observer');
             $manager = $isolated->make('mautic');
             check($manager->on('service')->contacts()->get(1)->data('id') === 1, 'Typed operation missed the custom transport');
             check($manager->requestOn('service', 'post', 'contacts/1?flag=1', [ 'a' => 'a b' ]) === [ 'contact' => [ 'id' => 1 ] ],
                 'Legacy operation missed the custom transport');
             check(count($transport->calls) === 3, 'Expected one token exchange and two API calls');
+            $auth = array_values(array_filter($observer->events, static fn ($event) =>
+                $event instanceof \CostaMateus\Mautic\Observability\Events\AuthenticationCompleted));
+            check(count($auth) === 2
+                && $auth[ 0 ]->authenticationAction === \CostaMateus\Mautic\Observability\Enums\AuthenticationAction::TokenAcquired
+                && $auth[ 0 ]->httpStatus === 200
+                && $auth[ 1 ]->authenticationAction === \CostaMateus\Mautic\Observability\Enums\AuthenticationAction::TokenReused
+                && $auth[ 1 ]->httpStatus === null
+                && $auth[ 0 ]->operationId !== $auth[ 1 ]->operationId,
+                'Client Credentials acquisition and reuse were not distinguished or correlated');
+            check(!str_contains(json_encode($observer->events, JSON_THROW_ON_ERROR), 'fixture-bearer'), 'Token escaped observations');
             [ [ $token, $tokenOptions ], [ $typed, $typedOptions ], [ $legacy, $legacyOptions ] ] = $transport->calls;
             check($token->getUri()->getPath() === '/mautic/oauth/v2/token' && $token->getMethod() === 'POST'
                 && str_contains((string) $token->getBody(), 'grant_type=client_credentials') && !$token->hasHeader('Authorization'),
@@ -1115,6 +1186,23 @@ try {
                 && $legacyOptions->allowRedirects === false && $legacyOptions->verifyTls === true, 'Client Credentials profiles were flattened');
             check($app->make(\CostaMateus\Mautic\Contracts\HttpTransportInterface::class)
                 instanceof \CostaMateus\Mautic\Http\Transport\GuzzleTransport, 'Custom transport leaked into a different container');
+            $transport->apiStatus = 401;
+            check($manager->requestOn('service', 'GET', 'contacts') === 401, 'HTTP 401 behavior changed');
+            $transport->apiStatus = 200;
+            $manager->requestOn('service', 'GET', 'contacts');
+            $auth = array_values(array_filter($observer->events, static fn ($event) =>
+                $event instanceof \CostaMateus\Mautic\Observability\Events\AuthenticationCompleted));
+            check(count($auth) === 5
+                && $auth[ 2 ]->authenticationAction === \CostaMateus\Mautic\Observability\Enums\AuthenticationAction::TokenReused
+                && $auth[ 3 ]->authenticationAction === \CostaMateus\Mautic\Observability\Enums\AuthenticationAction::TokenInvalidated
+                && $auth[ 4 ]->authenticationAction === \CostaMateus\Mautic\Observability\Enums\AuthenticationAction::TokenReissued,
+                'Token invalidation and reissue were not distinguished');
+            $isolated[ 'config' ]->set('mautic.observability.observe_fakes', true);
+            $manager->fake([ 'GET contacts' => $manager->response('', 401) ]);
+            $manager->requestOn('service', 'GET', 'contacts');
+            $afterFake = array_values(array_filter($observer->events, static fn ($event) =>
+                $event instanceof \CostaMateus\Mautic\Observability\Events\AuthenticationCompleted));
+            check(count($afterFake) === 5 && count($transport->calls) === 6, 'Simulated OAuth operation triggered actual authentication');
         } finally {
             Application::setInstance($app);
         }
@@ -1333,6 +1421,17 @@ try {
         $app[ 'config' ]->set('mautic.connections.transfers', [
             'version' => 'BasicAuth', 'username' => 'fixture', 'password' => 'fixture', 'baseUrl' => 'http://'.$address.'/advanced',
         ]);
+        $originalObservation = config('mautic.observability');
+        config([ 'mautic.observability' => [ 'enabled' => true, 'connections' => [ 'transfers' => 'files' ] ] ]);
+        $observer = new class implements \CostaMateus\Mautic\Observability\Contracts\ObservationObserverInterface {
+            public array $events = [];
+            public function observe(\CostaMateus\Mautic\Observability\Events\OperationCompleted|\CostaMateus\Mautic\Observability\Events\TransportAttemptCompleted|\CostaMateus\Mautic\Observability\Events\AuthenticationCompleted $event): void
+            {
+                $this->events[] = $event;
+            }
+        };
+        $app->instance('test.transfer.observer', $observer);
+        $app->make(\CostaMateus\Mautic\Observability\ObserverDispatcher::class)->register('test.transfer.observer');
         $http = $app->make('mautic')->on('transfers')->http();
         $resource = fopen('php://temp', 'w+b');
         fwrite($resource, 'skipfixture');
@@ -1413,7 +1512,21 @@ try {
                     }
                 }
             }
+            $operations = array_values(array_filter($observer->events, static fn ($event) =>
+                $event instanceof \CostaMateus\Mautic\Observability\Events\OperationCompleted));
+            $types = array_map(static fn ($event) => $event->operationType->value, $operations);
+            check(in_array('upload', $types, true) && in_array('download', $types, true), 'File transfer operations were not observed');
+            check(count(array_filter($operations, static fn ($event) => $event->outcome === \CostaMateus\Mautic\Observability\Enums\Outcome::Failure)) > 0,
+                'File transfer failures were not observed');
+            ob_start();
+            var_dump($observer->events);
+            $debug = ob_get_clean();
+            foreach ([ $debug, serialize($observer->events), json_encode($observer->events, JSON_THROW_ON_ERROR) ] as $representation) {
+                check(!str_contains($representation, $destination) && !str_contains($representation, 'fixture.txt')
+                    && !str_contains($representation, 'skipfixture'), 'File path or content escaped observation data');
+            }
         } finally {
+            config([ 'mautic.observability' => $originalObservation ]);
             fclose($resource);
             if (is_file($destination)) {
                 unlink($destination);
@@ -1677,6 +1790,257 @@ try {
                 }
             }
             rmdir($directory);
+        }
+    };
+
+    $tests[ 'observability catalog exposes only explicitly approved connection aliases' ] = static function () use ($app): void {
+        $config = $app[ 'config' ];
+        $original = $config->get('mautic');
+        try {
+            $config->set('mautic', [
+                'default' => 'private-name',
+                'connections' => [
+                    'private-name' => [
+                        'version' => 'BasicAuth',
+                        'username' => 'CANARY-username',
+                        'password' => 'CANARY-password',
+                        'baseUrl' => 'https://CANARY-host.invalid',
+                    ],
+                    'service' => [
+                        'version' => 'OAuth2',
+                        'grant_type' => 'client_credentials',
+                        'clientKey' => 'CANARY-client',
+                        'clientSecret' => 'CANARY-secret',
+                    ],
+                    'hidden' => [ 'version' => 'OAuth2' ],
+                    'duplicate-a' => [ 'version' => 'OAuth2' ],
+                    'duplicate-b' => [ 'version' => 'BasicAuth' ],
+                    'invalid' => [ 'version' => 'OAuth2' ],
+                ],
+                'observability' => [
+                    'enabled' => false,
+                    'connections' => [
+                        'private-name' => 'primary',
+                        'service' => 'automation',
+                        'duplicate-a' => 'duplicate',
+                        'duplicate-b' => 'duplicate',
+                        'invalid' => 'bad/alias',
+                    ],
+                ],
+            ]);
+            $catalog = $app->make(\CostaMateus\Mautic\Observability\Contracts\ConnectionCatalogInterface::class);
+            check($catalog->connections() === [], 'Disabled observability disclosed connections');
+            $config->set('mautic.observability.enabled', true);
+            $descriptors = $catalog->connections();
+            check(count($descriptors) === 2, 'Invalid, unmapped or duplicate aliases were exposed');
+            $byId = [];
+            foreach ($descriptors as $descriptor) {
+                $item = json_decode(json_encode($descriptor, JSON_THROW_ON_ERROR), true, flags: JSON_THROW_ON_ERROR);
+                $byId[ $item[ 'connection_id' ] ] = $item;
+            }
+            check($byId[ 'primary' ] === [
+                'connection_id' => 'primary',
+                'authentication_method' => 'basic',
+                'is_default' => true,
+            ], 'Basic connection descriptor leaked or misclassified fields');
+            check($byId[ 'automation' ] === [
+                'connection_id' => 'automation',
+                'authentication_method' => 'client_credentials',
+                'is_default' => false,
+            ], 'Client Credentials descriptor leaked or misclassified fields');
+            check(!str_contains(serialize($descriptors), 'CANARY') && !str_contains(serialize($descriptors), 'private-name'),
+                'Secret or raw connection name escaped the catalog');
+        } finally {
+            $config->set('mautic', $original);
+        }
+    };
+
+    $tests[ 'observation events are immutable and isolated from failing or recursive consumers' ] = static function () use ($app): void {
+        $config = $app[ 'config' ];
+        $original = $config->get('mautic');
+        try {
+            $config->set('mautic.observability.enabled', true);
+            $connection = new \CostaMateus\Mautic\Observability\Data\ConnectionDescriptor(
+                'primary', \CostaMateus\Mautic\Observability\Enums\AuthenticationMethod::Basic, true);
+            $event = new \CostaMateus\Mautic\Observability\Events\OperationCompleted(
+                $connection, '123e4567-e89b-42d3-a456-426614174000',
+                \CostaMateus\Mautic\Observability\Enums\Source::Real, 10,
+                \CostaMateus\Mautic\Observability\Enums\OperationType::Legacy,
+                \CostaMateus\Mautic\Observability\Enums\Resource::Generic,
+                \CostaMateus\Mautic\Observability\Enums\HttpMethod::Get,
+                \CostaMateus\Mautic\Observability\Enums\Outcome::Success, 200, null, 1);
+            $serialized = json_decode(json_encode($event, JSON_THROW_ON_ERROR), true, flags: JSON_THROW_ON_ERROR);
+            check(count($serialized) === 15 && $serialized[ 'schema_version' ] === 1
+                && $serialized[ 'connection_id' ] === 'primary' && $serialized[ 'http_status' ] === 200
+                && $serialized[ 'source' ] === 'real', 'Unexpected observation schema');
+            check((new ReflectionClass($event))->isReadOnly(), 'Event is mutable');
+            $dispatcher = new \CostaMateus\Mautic\Observability\ObserverDispatcher($app, $config);
+            $observer = new class($dispatcher, $event) implements \CostaMateus\Mautic\Observability\Contracts\ObservationObserverInterface {
+                public int $count = 0;
+                public function __construct(private object $dispatcher, private object $event) {}
+                public function observe(\CostaMateus\Mautic\Observability\Events\OperationCompleted|\CostaMateus\Mautic\Observability\Events\TransportAttemptCompleted|\CostaMateus\Mautic\Observability\Events\AuthenticationCompleted $event): void
+                {
+                    $this->count++;
+                    $this->dispatcher->dispatch($this->event);
+                    throw new RuntimeException('CANARY-exception');
+                }
+            };
+            $recipient = new class implements \CostaMateus\Mautic\Observability\Contracts\ObservationObserverInterface {
+                public int $count = 0;
+                public function observe(\CostaMateus\Mautic\Observability\Events\OperationCompleted|\CostaMateus\Mautic\Observability\Events\TransportAttemptCompleted|\CostaMateus\Mautic\Observability\Events\AuthenticationCompleted $event): void
+                {
+                    $this->count++;
+                }
+            };
+            $app->instance('test.observer.throwing', $observer);
+            $app->instance('test.observer.recipient', $recipient);
+            $dispatcher->register('test.observer.throwing');
+            $dispatcher->register('test.observer.recipient');
+            $dispatcher->dispatch($event);
+            check($observer->count === 1 && $recipient->count === 1, 'Consumer failure or recursion altered delivery');
+            $config->set('mautic.observability.enabled', false);
+            $dispatcher->dispatch($event);
+            check($recipient->count === 1, 'Disabled observation delivered an event');
+        } finally {
+            $config->set('mautic', $original);
+        }
+    };
+
+    $tests[ 'legacy observations report real status without exposing endpoints or interpreting JSON integers' ] = static function () use ($root, $app): void {
+        $isolated = new Application($root);
+        $isolated->instance('config', new Repository());
+        $isolated->instance('files', new Filesystem());
+        $transport = new class implements \CostaMateus\Mautic\Contracts\HttpTransportInterface {
+            public int $calls = 0;
+            public ?Closure $onSend = null;
+            public function send(\Psr\Http\Message\RequestInterface $request, \CostaMateus\Mautic\Http\TransportOptions $options): \Psr\Http\Message\ResponseInterface
+            {
+                $this->calls++;
+                ($this->onSend ?? static fn () => null)($request);
+                return new \GuzzleHttp\Psr7\Response(200, [], '401');
+            }
+        };
+        $observer = new class implements \CostaMateus\Mautic\Observability\Contracts\ObservationObserverInterface {
+            public array $events = [];
+            public function observe(\CostaMateus\Mautic\Observability\Events\OperationCompleted|\CostaMateus\Mautic\Observability\Events\TransportAttemptCompleted|\CostaMateus\Mautic\Observability\Events\AuthenticationCompleted $event): void
+            {
+                $this->events[] = $event;
+            }
+        };
+        try {
+            $isolated->instance(\CostaMateus\Mautic\Contracts\HttpTransportInterface::class, $transport);
+            $isolated->register(MauticServiceProvider::class);
+            $isolated[ 'config' ]->set('mautic.connections.basic', [
+                'version' => 'BasicAuth', 'baseUrl' => 'https://example.test',
+                'username' => 'CANARY-user', 'password' => 'CANARY-password',
+            ]);
+            $isolated[ 'config' ]->set('mautic.observability.connections', [ 'basic' => 'public-basic' ]);
+            $isolated->instance('test.observer', $observer);
+            $isolated->make(\CostaMateus\Mautic\Observability\ObserverDispatcher::class)->register('test.observer');
+            $manager = $isolated->make('mautic');
+            check($manager->requestOn('basic', 'GET', 'contacts/CANARY-id') === 401, 'Legacy return changed');
+            check($observer->events === [], 'Disabled observations were emitted');
+            $isolated[ 'config' ]->set('mautic.observability.enabled', true);
+            check($manager->requestOn('basic', 'GET', 'contacts/CANARY-id') === 401, 'Legacy return changed');
+            check(count($observer->events) === 2, 'Expected one transport attempt and one operation');
+            [ $attempt, $operation ] = $observer->events;
+            check($attempt instanceof \CostaMateus\Mautic\Observability\Events\TransportAttemptCompleted
+                && $operation instanceof \CostaMateus\Mautic\Observability\Events\OperationCompleted
+                && $attempt->operationId === $operation->operationId
+                && $operation->httpStatus === 200 && $operation->attemptCount === 1
+                && $operation->outcome === \CostaMateus\Mautic\Observability\Enums\Outcome::Success,
+                'Actual HTTP status or correlation was lost');
+            check(!str_contains(json_encode($observer->events, JSON_THROW_ON_ERROR), 'CANARY'), 'Sensitive data escaped observations');
+            $manager->fake([ 'GET contacts/private' => $manager->response('401', 200) ]);
+            $manager->requestOn('basic', 'GET', 'contacts/private');
+            check(count($observer->events) === 2, 'Fake was observed without opt-in');
+            $isolated[ 'config' ]->set('mautic.observability.observe_fakes', true);
+            $manager->requestOn('basic', 'GET', 'contacts/private');
+            check(count($observer->events) === 4
+                && $observer->events[ 3 ]->source === \CostaMateus\Mautic\Observability\Enums\Source::Simulated
+                && $transport->calls === 2, 'Fake observation called the real transport or lost its source'); 
+            $observer->events = [];
+            $manager->fake([ 'GET contacts/123' => $manager->jsonResponse([ 'invalid' => true ]) ]);
+            try {
+                $manager->on('basic')->contacts()->get(123);
+                throw new RuntimeException('Malformed typed response was accepted');
+            } catch (\CostaMateus\Mautic\Exceptions\InvalidResponseException) {}
+            check(count($observer->events) === 2
+                && $observer->events[ 0 ]->httpStatus === 200
+                && $observer->events[ 1 ]->httpStatus === 200
+                && $observer->events[ 1 ]->outcome === \CostaMateus\Mautic\Observability\Enums\Outcome::Failure
+                && $observer->events[ 1 ]->errorCategory === \CostaMateus\Mautic\Observability\Enums\ErrorCategory::InvalidResponse,
+                'Typed validation was not included in the operation outcome');
+
+            $observer->events = [];
+            $manager->fake([
+                'GET retry' => $manager->sequence([ $manager->response('', 503), $manager->response('ok', 200) ]),
+            ]);
+            check($manager->httpFor('basic')->retry(2)->get('retry')->body() === 'ok', 'Retry result changed');
+            check(count($observer->events) === 3 && $observer->events[ 0 ]->httpStatus === 503
+                && $observer->events[ 1 ]->httpStatus === 200 && $observer->events[ 2 ]->attemptCount === 2
+                && $observer->events[ 0 ]->operationId === $observer->events[ 2 ]->operationId
+                && $observer->events[ 1 ]->operationId === $observer->events[ 2 ]->operationId,
+                'Retries were not correlated to exactly one operation');
+            foreach ([ 401 => 'authentication', 403 => 'authorization', 404 => 'not_found', 422 => 'validation', 429 => 'rate_limit', 503 => 'server' ] as $status => $category) {
+                $observer->events = [];
+                $manager->fake([ 'GET status' => $manager->response('', $status) ]);
+                try {
+                    $manager->httpFor('basic')->get('status');
+                    throw new RuntimeException('Expected a failed HTTP operation');
+                } catch (\CostaMateus\Mautic\Exceptions\MauticException) {}
+                check(count($observer->events) === 2 && $observer->events[ 0 ]->httpStatus === $status
+                    && $observer->events[ 1 ]->httpStatus === $status
+                    && $observer->events[ 1 ]->errorCategory?->value === $category, 'HTTP error category was not preserved');
+            }
+            foreach ([ 'timeout' => $manager->failedTimeout(), 'transport' => $manager->failedConnection() ] as $category => $response) {
+                $observer->events = [];
+                $manager->fake([ 'GET failure' => $response ]);
+                try {
+                    $manager->httpFor('basic')->get('failure');
+                    throw new RuntimeException('Expected transport failure');
+                } catch (\CostaMateus\Mautic\Exceptions\MauticException) {}
+                check(count($observer->events) === 2 && $observer->events[ 1 ]->httpStatus === null
+                    && $observer->events[ 1 ]->errorCategory?->value === $category, 'Transport failure metadata was not preserved');
+            }
+            $observer->events = [];
+            try {
+                $manager->on('basic')->contacts()->get(0);
+                throw new RuntimeException('Expected invalid resource input');
+            } catch (InvalidArgumentException) {}
+            check(count($observer->events) === 1 && $observer->events[ 0 ]->httpStatus === null
+                && $observer->events[ 0 ]->outcome === \CostaMateus\Mautic\Observability\Enums\Outcome::Failure,
+                'Typed local validation did not emit a terminal observation');
+
+            $observer->events = [];
+            $manager->restore();
+            $isolated[ 'config' ]->set('mautic.connections.secondary', $isolated[ 'config' ]->get('mautic.connections.basic'));
+            $isolated[ 'config' ]->set('mautic.observability.connections', [ 'basic' => 'public-basic', 'secondary' => 'public-secondary' ]);
+            $transport->onSend = static function ($request) use ($manager): void {
+                if (str_ends_with($request->getUri()->getPath(), '/outer')) {
+                    $manager->requestOn('secondary', 'GET', 'inner');
+                }
+                if (str_ends_with($request->getUri()->getPath(), '/suspend')) {
+                    Fiber::suspend();
+                }
+            };
+            $manager->requestOn('basic', 'GET', 'outer');
+            check(count($observer->events) === 4 && $observer->events[ 1 ]->connectionId === 'public-secondary'
+                && $observer->events[ 3 ]->connectionId === 'public-basic'
+                && $observer->events[ 1 ]->operationId !== $observer->events[ 3 ]->operationId,
+                'Nested operations mixed observation contexts');
+            $observer->events = [];
+            $fiber = new Fiber(static fn () => $manager->requestOn('basic', 'GET', 'suspend'));
+            $fiber->start();
+            $manager->requestOn('secondary', 'GET', 'other');
+            $fiber->resume();
+            check(count($observer->events) === 4 && $observer->events[ 1 ]->connectionId === 'public-secondary'
+                && $observer->events[ 3 ]->connectionId === 'public-basic'
+                && $observer->events[ 1 ]->operationId !== $observer->events[ 3 ]->operationId,
+                'Concurrent Fiber operations mixed observation contexts');
+
+        } finally {
+            Application::setInstance($app);
         }
     };
 

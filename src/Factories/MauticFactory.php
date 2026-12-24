@@ -17,12 +17,20 @@ use CostaMateus\Mautic\Models\MauticConsumer;
 use CostaMateus\Mautic\Exceptions\MauticException;
 use Illuminate\Contracts\Cache\LockTimeoutException;
 use CostaMateus\Mautic\Authentication\ClientCredentialsTokens;
+use CostaMateus\Mautic\Observability\Enums\{AuthenticationAction, ErrorCategory, Outcome};
+use CostaMateus\Mautic\Observability\ObservationRuntime;
 
 class MauticFactory
 {
     private ?ClientCredentialsTokens $clientCredentials = null;
 
-    public function __construct(private ?HttpTransportInterface $transport = null) {}
+    public function __construct(private ?HttpTransportInterface $transport = null, private ?\CostaMateus\Mautic\Observability\ObservationRuntime $observability = null) {}
+
+    private function sendObservedRequest(HttpRequest $request, TransportOptions $options): ResponseInterface
+    {
+        $send = fn () => $this->transport()->send($request, $options);
+        return $this->observability === null ? $send() : $this->observability->attempt($send);
+    }
 
     private function transport(): HttpTransportInterface
     {
@@ -90,7 +98,7 @@ class MauticFactory
 
     protected function createClientCredentialsTokens(): ClientCredentialsTokens
     {
-        return new ClientCredentialsTokens(transport: $this->transport());
+        return new ClientCredentialsTokens(transport: $this->transport(), observability: $this->observability);
     }
 
     public function getDefaultConnection()
@@ -160,17 +168,21 @@ class MauticFactory
         $request = new HttpRequest($method === null ? null : strtoupper($method), $url, $headers,
             empty($body) ? null : http_build_query($body, '', '&'));
         if ($typed) {
-            return $this->transport()->send($request, $options);
+            return $this->sendObservedRequest($request, $options);
         }
 
         try {
-            $response = $this->transport()->send($request, $options);
+            $response = $this->sendObservedRequest($request, $options);
 
             if ($clientCredentials && $response->getStatusCode() >= 300) {
                 return $response->getStatusCode();
             }
 
-            return json_decode($response->getBody(), true);
+            $decoded = json_decode($response->getBody(), true);
+            if (json_last_error() !== JSON_ERROR_NONE) {
+                $this->observability?->invalidResponse();
+            }
+            return $decoded;
         } catch (ClientException $e) {
             return $e->getResponse()->getStatusCode();
         } catch (GuzzleException $e) {
@@ -207,21 +219,40 @@ class MauticFactory
             throw new InvalidArgumentException('Use request() or requestOn() with Mautic Client Credentials.');
         }
 
-        return $this->withTokenLock($config, function () use ($config) {
-            $consumer = $this->latestToken($config);
-            if (!$consumer || !$this->checkExpirationTime($consumer->expires)) {
-                return $consumer;
-            }
-            if (!$consumer->refresh_token) {
-                return null;
-            }
+        $action = null;
+        $status = null;
+        $category = null;
+        $started = hrtime(true);
+        $outcome = Outcome::Failure;
+        try {
+            $result = $this->withTokenLock($config, function () use ($config, &$action, &$status, &$category) {
+                $consumer = $this->latestToken($config);
+                if (!$consumer || !$this->checkExpirationTime($consumer->expires)) {
+                    if ($consumer) {
+                        $action = AuthenticationAction::TokenReused;
+                    }
+                    return $consumer;
+                }
+                if (!$consumer->refresh_token) {
+                    return null;
+                }
 
-            return $this->exchangeToken($config, [ 'grant_type' => 'refresh_token', 'refresh_token' => $consumer->refresh_token ]);
-        });
+                $action = AuthenticationAction::TokenRefreshed;
+                return $this->exchangeToken($config, [ 'grant_type' => 'refresh_token', 'refresh_token' => $consumer->refresh_token ], $status, $category);
+            });
+            $outcome = $result instanceof MauticConsumer ? Outcome::Success : Outcome::Failure;
+            return $result;
+        } finally {
+            if ($action !== null && is_string($config[ 'name' ] ?? null)) {
+                // Laravel's lock callback has returned and released the lock before delivery.
+                $this->observability?->authentication($config[ 'name' ], $action, $outcome, $status, $category, $started);
+            }
+        }
     }
 
     public function beginAuthorization(array $config): string
     {
+        $started = hrtime(true);
         $config = $this->getConfig($config);
         $this->startSession();
         $state = bin2hex(random_bytes(32));
@@ -235,13 +266,15 @@ class MauticFactory
         ];
         $_SESSION[ 'mautic_authorization' ] = $pending;
 
-        return $this->url($config, 'oauth/v2/authorize').'?'.http_build_query([
+        $redirect = $this->url($config, 'oauth/v2/authorize').'?'.http_build_query([
             'grant_type' => 'authorization_code',
             'client_id' => $config[ 'clientKey' ],
             'redirect_uri' => $config[ 'callback' ],
             'state' => $state,
             'response_type' => 'code',
         ], '', '&', PHP_QUERY_RFC3986);
+        $this->observability?->authentication($config[ 'name' ], AuthenticationAction::AuthorizationInitiated, Outcome::Success, null, null, $started);
+        return $redirect;
     }
 
     public function completeAuthorization(array $query, ?string $expectedConnection = null): MauticConsumer
@@ -270,9 +303,22 @@ class MauticFactory
                 break;
             }
 
-            $consumer = $this->withTokenLock($config, fn () => $this->exchangeToken(
-                $config, [ 'grant_type' => 'authorization_code', 'code' => $code ]
-            ));
+            $status = null;
+            $category = null;
+            $attempted = false;
+            $outcome = Outcome::Failure;
+            $started = hrtime(true);
+            try {
+                $consumer = $this->withTokenLock($config, function () use ($config, $code, &$attempted, &$status, &$category) {
+                    $attempted = true;
+                    return $this->exchangeToken($config, [ 'grant_type' => 'authorization_code', 'code' => $code ], $status, $category);
+                });
+                $outcome = $consumer instanceof MauticConsumer ? Outcome::Success : Outcome::Failure;
+            } finally {
+                if ($attempted) {
+                    $this->observability?->authentication($name, AuthenticationAction::TokenExchange, $outcome, $status, $category, $started);
+                }
+            }
             if ($consumer instanceof MauticConsumer) {
                 return $consumer;
             }
@@ -386,7 +432,7 @@ class MauticFactory
         }
     }
 
-    private function exchangeToken(array $config, array $grant): MauticConsumer|array|null
+    private function exchangeToken(array $config, array $grant, ?int &$status = null, ?ErrorCategory &$category = null): MauticConsumer|array|null
     {
         try {
             $body = $grant + [
@@ -400,10 +446,17 @@ class MauticFactory
                 new TransportOptions(connectTimeout: 5, timeout: 10, allowRedirects: false),
             );
         } catch (ClientException $e) {
+            try {
+                $status = $e->getResponse()->getStatusCode();
+            } catch (\Throwable) {
+                // Preserve the original token exchange behavior if metadata is unavailable.
+            }
             $error = json_decode($e->getResponse()->getBody(), true);
 
             return is_array($error) ? $error : null;
-        } catch (TransferException) {
+        } catch (TransferException $failure) {
+            $status = ObservationRuntime::errorStatus($failure);
+            $category = ObservationRuntime::errorCategory($failure);
             throw new MauticException('Mautic token exchange did not complete.');
         }
 
@@ -412,10 +465,12 @@ class MauticFactory
         $lifetime = filter_var($data[ 'expires_in' ] ?? null, FILTER_VALIDATE_INT, [
             'options' => [ 'min_range' => 1, 'max_range' => PHP_INT_MAX - $now ],
         ]);
-        if ($response->getStatusCode() >= 300 || $lifetime === false
+        $status = $response->getStatusCode();
+        if ($status >= 300 || $lifetime === false
             || !is_string($data[ 'access_token' ] ?? null) || $data[ 'access_token' ] === ''
             || !is_string($data[ 'refresh_token' ] ?? null) || $data[ 'refresh_token' ] === ''
             || !is_string($data[ 'token_type' ] ?? null) || strcasecmp($data[ 'token_type' ], 'bearer') !== 0) {
+            $category = $status >= 200 && $status < 300 ? ErrorCategory::InvalidResponse : null;
             throw new MauticException('Mautic did not return a valid OAuth token pair.');
         }
 
