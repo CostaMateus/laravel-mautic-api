@@ -585,6 +585,7 @@ try {
         $runtime = new \CostaMateus\Mautic\Observability\ObservationRuntime(new \CostaMateus\Mautic\Observability\ConnectionCatalog($app[ 'config' ]), $dispatcher, $app[ 'config' ]);
         $stack = \GuzzleHttp\HandlerStack::create(new \GuzzleHttp\Handler\MockHandler([
             new \GuzzleHttp\Psr7\Response(200, [], '{"access_token":"replacement","refresh_token":"rotated","token_type":"Bearer","expires_in":3600}'),
+            new \GuzzleHttp\Psr7\Response(200, [], '{"access_token":"CANARY-access","refresh_token":"CANARY-refresh","token_type":"Bearer","expires_in":3600}'),
         ]));
         $stack->push(\GuzzleHttp\Middleware::history($history));
         $factory = new MauticFactory(new \CostaMateus\Mautic\Http\Transport\GuzzleTransport(new \GuzzleHttp\Client([ 'handler' => $stack ])), $runtime);
@@ -632,6 +633,22 @@ try {
             check($request->getMethod() === 'POST' && str_ends_with($request->getUri()->getPath(), '/oauth/v2/token')
                 && $form[ 'grant_type' ] === 'refresh_token' && $form[ 'refresh_token' ] === 'refresh-fixture'
                 && $history[ 0 ][ 'options' ][ 'allow_redirects' ] === false, 'Authorization Code transport profile changed');
+            $url = $factory->beginAuthorization($config);
+            parse_str(parse_url($url, PHP_URL_QUERY), $parameters);
+            check(count($observer->events) === 3
+                && $observer->events[ 2 ]->authenticationAction === \CostaMateus\Mautic\Observability\Enums\AuthenticationAction::AuthorizationInitiated,
+                'Interactive authorization initiation was not distinguished');
+            try {
+                $factory->completeAuthorization([ 'state' => 'CANARY-invalid', 'code' => 'CANARY-code' ], 'transport_fixture');
+                throw new RuntimeException('Invalid OAuth state was accepted');
+            } catch (\CostaMateus\Mautic\Exceptions\MauticException) {}
+            check(count($observer->events) === 3, 'An invalid callback disclosed a connection');
+            $factory->completeAuthorization([ 'state' => $parameters[ 'state' ], 'code' => 'CANARY-code' ], 'transport_fixture');
+            check(count($observer->events) === 4 && $observer->outsideLock
+                && $observer->events[ 3 ]->authenticationAction === \CostaMateus\Mautic\Observability\Enums\AuthenticationAction::TokenExchange
+                && $observer->events[ 3 ]->httpStatus === 200 && $observer->events[ 3 ]->operationId === null,
+                'Authorization code exchange did not emit a standalone event outside the lock');
+            check(!str_contains(json_encode($observer->events, JSON_THROW_ON_ERROR), 'CANARY'), 'OAuth code or token escaped observation');
         } finally {
             MauticConsumer::where('connection', 'transport_fixture')->delete();
             $token->delete();
@@ -1110,6 +1127,7 @@ try {
         $isolated->instance('files', new Filesystem());
         $transport = new class implements \CostaMateus\Mautic\Contracts\HttpTransportInterface {
             public array $calls = [];
+            public int $apiStatus = 200;
 
             public function send(\Psr\Http\Message\RequestInterface $request, \CostaMateus\Mautic\Http\TransportOptions $options): \Psr\Http\Message\ResponseInterface
             {
@@ -1118,7 +1136,7 @@ try {
                     ? '{"access_token":"fixture-bearer","token_type":"Bearer","expires_in":3600}'
                     : '{"contact":{"id":1}}';
 
-                return new \GuzzleHttp\Psr7\Response(200, [], $body);
+                return new \GuzzleHttp\Psr7\Response(str_ends_with($request->getUri()->getPath(), '/token') ? 200 : $this->apiStatus, [], $body);
             }
         };
         try {
@@ -1168,6 +1186,23 @@ try {
                 && $legacyOptions->allowRedirects === false && $legacyOptions->verifyTls === true, 'Client Credentials profiles were flattened');
             check($app->make(\CostaMateus\Mautic\Contracts\HttpTransportInterface::class)
                 instanceof \CostaMateus\Mautic\Http\Transport\GuzzleTransport, 'Custom transport leaked into a different container');
+            $transport->apiStatus = 401;
+            check($manager->requestOn('service', 'GET', 'contacts') === 401, 'HTTP 401 behavior changed');
+            $transport->apiStatus = 200;
+            $manager->requestOn('service', 'GET', 'contacts');
+            $auth = array_values(array_filter($observer->events, static fn ($event) =>
+                $event instanceof \CostaMateus\Mautic\Observability\Events\AuthenticationCompleted));
+            check(count($auth) === 5
+                && $auth[ 2 ]->authenticationAction === \CostaMateus\Mautic\Observability\Enums\AuthenticationAction::TokenReused
+                && $auth[ 3 ]->authenticationAction === \CostaMateus\Mautic\Observability\Enums\AuthenticationAction::TokenInvalidated
+                && $auth[ 4 ]->authenticationAction === \CostaMateus\Mautic\Observability\Enums\AuthenticationAction::TokenReissued,
+                'Token invalidation and reissue were not distinguished');
+            $isolated[ 'config' ]->set('mautic.observability.observe_fakes', true);
+            $manager->fake([ 'GET contacts' => $manager->response('', 401) ]);
+            $manager->requestOn('service', 'GET', 'contacts');
+            $afterFake = array_values(array_filter($observer->events, static fn ($event) =>
+                $event instanceof \CostaMateus\Mautic\Observability\Events\AuthenticationCompleted));
+            check(count($afterFake) === 5 && count($transport->calls) === 6, 'Simulated OAuth operation triggered actual authentication');
         } finally {
             Application::setInstance($app);
         }
