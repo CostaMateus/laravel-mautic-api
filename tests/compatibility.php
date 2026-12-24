@@ -1723,7 +1723,7 @@ try {
             $byId = [];
             foreach ($descriptors as $descriptor) {
                 $item = json_decode(json_encode($descriptor, JSON_THROW_ON_ERROR), true, flags: JSON_THROW_ON_ERROR);
-                $byId[$item[ 'connection_id' ]] = $item;
+                $byId[ $item[ 'connection_id' ] ] = $item;
             }
             check($byId[ 'primary' ] === [
                 'connection_id' => 'primary',
