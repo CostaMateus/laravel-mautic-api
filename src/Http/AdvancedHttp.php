@@ -16,6 +16,8 @@ use Psr\Http\Message\ResponseInterface;
 final class AdvancedHttp
 {
     public const DEFAULTS = [
+        'upload' => [ 'max_bytes' => 104857600, 'timeout' => 120 ],
+        'download' => [ 'max_bytes' => 104857600, 'timeout' => 120 ],
         'connect_timeout' => 5.0, 'timeout' => 30.0, 'max_response_bytes' => 10485760,
         'retry' => [
             'enabled' => false, 'max_attempts' => 3, 'initial_delay_ms' => 250, 'max_delay_ms' => 2000,
@@ -85,7 +87,7 @@ final class AdvancedHttp
     }
 
     public function send(BoundedHttpTransportInterface $transport, #[\SensitiveParameter] RequestInterface $request,
-        array $settings, bool $noProxy, string $connection, string $endpoint): ResponseInterface
+        #[\SensitiveParameter] array $settings, bool $noProxy, string $connection, string $endpoint): ResponseInterface
     {
         $method = $request->getMethod();
         $policy = $settings[ 'retry' ];
@@ -105,9 +107,13 @@ final class AdvancedHttp
                     connectTimeout: min($timeout, $settings[ 'connect_timeout' ]), timeout: $timeout,
                     allowRedirects: false, httpErrors: false, verifyTls: true, disableProxy: $noProxy,
                     maxResponseBytes: $settings[ 'max_response_bytes' ],
+                    downloadSink: $settings[ 'download_sink' ] ?? null,
+                    downloadErrorBytes: $settings[ 'download_error_bytes' ] ?? null,
                 ));
                 $eligible = in_array($response->getStatusCode(), [ 429, 502, 503, 504 ], true);
                 $retryAfter = $this->retryAfter($response);
+            } catch (Errors\FileTransferException $failure) {
+                throw $failure::forOperation($failure->getMessage(), $connection, $endpoint, $method, $failure->getStatusCode());
             } catch (Errors\ResponseSizeExceededException $failure) {
                 throw Errors\ResponseSizeExceededException::forOperation('Mautic response exceeded its size limit.', $connection, $endpoint, $method,
                     $failure->getStatusCode() ?? ($failure->getCode() ?: null));
@@ -193,6 +199,19 @@ final class AdvancedHttp
             return new MauticHttpResponse($status, $connection, $method, $endpoint, $content, $response->getHeaders());
         } finally {
             $stream->close();
+        }
+    }
+
+    public function completeDownload(#[\SensitiveParameter] ResponseInterface $response, #[\SensitiveParameter] DownloadTransfer $download,
+        string $connection, string $endpoint): MauticDownloadResponse
+    {
+        try {
+            if ($response->getStatusCode() !== 200) {
+                $this->throwHttpFailure($response, $connection, 'GET', $endpoint);
+            }
+            return $download->publish($response, $connection, $endpoint);
+        } finally {
+            $response->getBody()->close();
         }
     }
 

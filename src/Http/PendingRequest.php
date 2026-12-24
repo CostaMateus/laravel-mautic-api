@@ -24,8 +24,82 @@ final readonly class PendingRequest
         return new self($this->connection, $this->dispatch, $state + $this->state);
     }
 
-    public function asForm(): self { return $this->with([ 'format' => 'form' ]); }
-    public function asJson(): self { return $this->with([ 'format' => 'json' ]); }
+    public function asForm(): self { return $this->format('form'); }
+    public function asJson(): self { return $this->format('json'); }
+    public function asMultipart(): self { return $this->format('multipart'); }
+
+    private function format(string $format): self
+    {
+        $previous = $this->state[ 'format' ] ?? null;
+        if (($format === 'multipart' && (($previous !== null && $previous !== 'multipart') || isset($this->state[ 'body' ])))
+            || ($previous === 'multipart' && $format !== 'multipart')) {
+            throw $this->invalid('Conflicting multipart body format.');
+        }
+        return $this->with([ 'format' => $format ]);
+    }
+
+    public function attach(#[\SensitiveParameter] string $name, #[\SensitiveParameter] mixed $contents,
+        #[\SensitiveParameter] ?string $filename = null, ?string $contentType = null): self
+    {
+        if (!is_string($contents) && !(is_resource($contents) && get_resource_type($contents) === 'stream')
+            && !$contents instanceof \Psr\Http\Message\StreamInterface) {
+            throw $this->invalid('Invalid multipart source.');
+        }
+        return $this->attachment($name, $contents, $filename, $contentType, false);
+    }
+
+    public function attachFile(#[\SensitiveParameter] string $name, #[\SensitiveParameter] string $path,
+        #[\SensitiveParameter] ?string $filename = null, ?string $contentType = null): self
+    {
+        if ($path === '' || str_contains($path, '://') || preg_match('/[\x00-\x1f\x7f]/', $path)
+            || (PHP_OS_FAMILY === 'Windows' && str_starts_with(str_replace('\\', '/', $path), '//'))) {
+            throw $this->invalid('Invalid local multipart source.');
+        }
+        return $this->attachment($name, $path, $filename ?? basename($path), $contentType, true);
+    }
+
+    private function attachment(#[\SensitiveParameter] string $name, #[\SensitiveParameter] mixed $source,
+        #[\SensitiveParameter] ?string $filename, ?string $contentType, bool $file): self
+    {
+        MultipartUpload::validateName($name);
+        if ($filename !== null) {
+            MultipartUpload::validateName($filename);
+        }
+        if ($contentType !== null && !preg_match('~^[a-zA-Z0-9!#$%&^_.+-]+/[a-zA-Z0-9!#$%&^_.+-]+$~D', $contentType)) {
+            throw $this->invalid('Invalid multipart content type.');
+        }
+        return $this->asMultipart()->with([
+            'attachments' => [ ...($this->state[ 'attachments' ] ?? []), [ $name, $source, $filename, $contentType, $file ] ],
+        ]);
+    }
+
+    public function maxUploadBytes(int $bytes): self
+    {
+        if ($bytes < 1 || $bytes > 104857600) {
+            throw $this->invalid('Invalid upload byte limit.');
+        }
+        return $this->with([ 'upload_max' => $bytes ]);
+    }
+
+    public function allowJson(bool $allow = true): self { return $this->with([ 'download_json' => $allow ]); }
+    public function validateZip(bool $validate = true): self { return $this->with([ 'download_zip' => $validate ]); }
+
+    public function download(#[\SensitiveParameter] string $endpoint, #[\SensitiveParameter] string $destination,
+        ?int $maxBytes = null, bool $overwrite = false): MauticDownloadResponse
+    {
+        $this->validateEndpoint('GET', $endpoint);
+        if (($this->state[ 'format' ] ?? null) === 'multipart' || isset($this->state[ 'body' ])
+            || ($this->state[ 'retry' ][ 'enabled' ] ?? false)) {
+            throw $this->invalid('Conflicting download options.');
+        }
+        $headers = $this->state[ 'headers' ] ?? [];
+        $query = implode('&', array_filter($this->state[ 'query' ] ?? [], static fn (string $part): bool => $part !== ''));
+        $transfer = new DownloadTransfer($destination, $overwrite, $this->state[ 'download_json' ] ?? false,
+            in_array('text/html', array_map('strtolower', $headers[ 'accept' ] ?? []), true),
+            $this->state[ 'download_zip' ] ?? false, $maxBytes);
+        return ($this->dispatch)($this->connection, 'GET', $endpoint, $endpoint.($query === '' ? '' : '?'.$query), $headers, null,
+            array_intersect_key($this->state, array_flip([ 'timeout', 'connect_timeout' ])), $transfer);
+    }
 
     public function withQueryParameters(#[\SensitiveParameter] array $query): self
     {
@@ -34,6 +108,7 @@ final readonly class PendingRequest
 
     public function withJsonBody(#[\SensitiveParameter] mixed $value): self
     {
+        $this->asJson();
         try {
             return $this->with([ 'format' => 'json', 'body' => json_encode($value, JSON_THROW_ON_ERROR) ]);
         } catch (\Throwable) {
@@ -88,11 +163,7 @@ final readonly class PendingRequest
     public function send(string $method, #[\SensitiveParameter] string $endpoint, #[\SensitiveParameter] array $data = []): MauticHttpResponse
     {
         $method = strtoupper($method);
-        if (!in_array($method, [ 'GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE' ], true)
-            || !preg_match('#^[A-Za-z0-9._~-]+(?:/[A-Za-z0-9._~-]+)*$#D', $endpoint)
-            || array_intersect(explode('/', $endpoint), [ '.', '..' ])) {
-            throw $this->invalid('Invalid HTTP method or relative Mautic endpoint.');
-        }
+        $this->validateEndpoint($method, $endpoint);
         $read = $method === 'GET' || $method === 'HEAD';
         $format = $this->state[ 'format' ] ?? 'form';
         $explicit = $this->state[ 'body' ] ?? null;
@@ -104,7 +175,12 @@ final readonly class PendingRequest
         $query = implode('&', array_filter(($read ? $this->queryParts($data) : []) + ($this->state[ 'query' ] ?? []),
             static fn (string $part): bool => $part !== ''));
         $body = null;
-        if (!$read && ($data !== [] || $explicit !== null || $format === 'json')) {
+        if ($format === 'multipart') {
+            if (!in_array($method, [ 'POST', 'PUT', 'PATCH' ], true) || ($this->state[ 'retry' ][ 'enabled' ] ?? false)) {
+                throw $this->invalid('Conflicting multipart method or retry policy.');
+            }
+            $body = new MultipartUpload($this->state[ 'attachments' ] ?? [], $data);
+        } elseif (!$read && ($data !== [] || $explicit !== null || $format === 'json')) {
             try {
                 $body = $format === 'json' ? ($explicit ?? json_encode($data, JSON_THROW_ON_ERROR)) : http_build_query($data, '', '&');
             } catch (\Throwable) {
@@ -113,7 +189,16 @@ final readonly class PendingRequest
             $headers[ 'content-type' ] = $format === 'json' ? 'application/json' : 'application/x-www-form-urlencoded';
         }
         return ($this->dispatch)($this->connection, $method, $endpoint, $endpoint.($query === '' ? '' : '?'.$query), $headers, $body,
-            array_intersect_key($this->state, array_flip([ 'timeout', 'connect_timeout', 'retry' ])));
+            array_intersect_key($this->state, array_flip([ 'timeout', 'connect_timeout', 'retry', 'upload_max' ])));
+    }
+
+    private function validateEndpoint(string $method, #[\SensitiveParameter] string $endpoint): void
+    {
+        if (!in_array($method, [ 'GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE' ], true)
+            || !preg_match('#^[A-Za-z0-9._~-]+(?:/[A-Za-z0-9._~-]+)*$#D', $endpoint)
+            || array_intersect(explode('/', $endpoint), [ '.', '..' ])) {
+            throw $this->invalid('Invalid HTTP method or relative Mautic endpoint.');
+        }
     }
 
     private function queryParts(#[\SensitiveParameter] array $query): array

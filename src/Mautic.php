@@ -118,8 +118,26 @@ class Mautic extends AbstractManager
     }
 
     private function advancedHttp(string $connection, string $method, #[\SensitiveParameter] string $endpoint,
-        #[\SensitiveParameter] string $path, #[\SensitiveParameter] array $headers, #[\SensitiveParameter] ?string $body,
-        #[\SensitiveParameter] array $options): \CostaMateus\Mautic\Http\MauticHttpResponse
+        #[\SensitiveParameter] string $path, #[\SensitiveParameter] array $headers, #[\SensitiveParameter] string|\CostaMateus\Mautic\Http\MultipartUpload|null $body,
+        #[\SensitiveParameter] array $options, #[\SensitiveParameter] ?\CostaMateus\Mautic\Http\DownloadTransfer $download = null
+    ): \CostaMateus\Mautic\Http\MauticHttpResponse|\CostaMateus\Mautic\Http\MauticDownloadResponse
+    {
+        $upload = $body instanceof \CostaMateus\Mautic\Http\MultipartUpload ? $body : null;
+        try {
+            $result = $this->executeAdvanced($connection, $method, $endpoint, $path, $headers, $body, $options, $download);
+            $upload?->assertComplete($result->status(), $connection, $endpoint, $method);
+            return $result;
+        } finally {
+            $upload?->close();
+            $download?->close();
+        }
+    }
+
+    private function executeAdvanced(string $connection, string $method, #[\SensitiveParameter] string $endpoint,
+        #[\SensitiveParameter] string $path, #[\SensitiveParameter] array $headers,
+        #[\SensitiveParameter] string|\CostaMateus\Mautic\Http\MultipartUpload|null $body,
+        #[\SensitiveParameter] array $options, #[\SensitiveParameter] ?\CostaMateus\Mautic\Http\DownloadTransfer $download
+    ): \CostaMateus\Mautic\Http\MauticHttpResponse|\CostaMateus\Mautic\Http\MauticDownloadResponse
     {
         try {
             $config = $this->getConnectionConfig($connection);
@@ -127,6 +145,34 @@ class Mautic extends AbstractManager
             $executor = $this->advanced ??= new \CostaMateus\Mautic\Http\AdvancedHttp();
             $settings = $executor->settings($this->config->get('mautic.http', []), $config[ 'http' ] ?? [], $options, $method);
             [ $url, $proxy ] = $executor->destination($config);
+            $upload = $body instanceof \CostaMateus\Mautic\Http\MultipartUpload;
+            if ($upload || $download !== null) {
+                if (!$transport instanceof \CostaMateus\Mautic\Contracts\FileTransferTransportInterface
+                    || ($options[ 'retry' ][ 'enabled' ] ?? false)) {
+                    throw new InvalidArgumentException();
+                }
+                $kind = $upload ? 'upload' : 'download';
+                $limits = $settings[ $kind ];
+                if (!is_array($limits) || !is_int($limits[ 'max_bytes' ] ?? null) || $limits[ 'max_bytes' ] < 1
+                    || $limits[ 'max_bytes' ] > 104857600) {
+                    throw new InvalidArgumentException();
+                }
+                $limit = ($upload ? ($options[ 'upload_max' ] ?? null) : $download->maxBytes) ?? $limits[ 'max_bytes' ];
+                $timeout = $options[ 'timeout' ] ?? $limits[ 'timeout' ] ?? null;
+                if ($limit < 1 || $limit > 104857600 || (!is_float($timeout) && !is_int($timeout))
+                    || !is_finite((float) $timeout) || $timeout < 0.001 || $timeout > PHP_INT_MAX / 1000) {
+                    throw new InvalidArgumentException();
+                }
+                $settings[ 'timeout' ] = $timeout;
+                $settings[ 'retry' ][ 'enabled' ] = false;
+                if ($upload) {
+                    [ $body, $headers[ 'content-type' ] ] = $body->requestBody($limit);
+                } else {
+                    $settings[ 'download_sink' ] = $download->open();
+                    $settings[ 'download_error_bytes' ] = $settings[ 'max_response_bytes' ];
+                    $settings[ 'max_response_bytes' ] = $limit;
+                }
+            }
             $request = new \GuzzleHttp\Psr7\Request($method, $url.'/api/'.$path, $headers, $body);
         } catch (InvalidArgumentException) {
             throw Errors\ConfigurationException::forOperation('Invalid advanced HTTP configuration or unsupported transport.', $connection, $endpoint, $method);
@@ -140,12 +186,14 @@ class Mautic extends AbstractManager
                         : 'Bearer '.$token;
                     return $executor->send($transport, $request->withHeader('Authorization', $authorization), $settings, $proxy, $connection, $endpoint);
                 });
-        } catch (Errors\ConfigurationException|Errors\TransportException|Errors\ResponseSizeExceededException|Errors\AuthenticationException|Errors\AuthorizationException $error) {
+        } catch (Errors\ConfigurationException|Errors\TransportException|Errors\ResponseSizeExceededException|Errors\AuthenticationException|Errors\AuthorizationException|Errors\FileTransferException $error) {
             throw $error;
         } catch (MauticException|InvalidArgumentException) {
             throw Errors\AuthenticationException::forOperation('Mautic authentication failed.', $connection, $endpoint, $method);
         }
-        return $executor->response($response, $connection, $method, $endpoint, $settings[ 'max_response_bytes' ]);
+        return $download === null
+            ? $executor->response($response, $connection, $method, $endpoint, $settings[ 'max_response_bytes' ])
+            : $executor->completeDownload($response, $download, $connection, $endpoint);
     }
 
     public function on(string $connection): MauticConnection
