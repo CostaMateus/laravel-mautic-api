@@ -41,6 +41,8 @@ jobs:
           extensions: curl, mbstring, pdo_sqlite
           coverage: none
           tools: composer:v2
+      - name: Lint PHP files
+        run: find src tests -type f -name '*.php' -print0 | xargs -0 -n1 php -l
       - run: composer validate --strict
       - run: composer require "laravel/framework:${{ matrix.laravel }}" --no-update --no-interaction
       - run: composer update --prefer-dist --no-progress --no-interaction --no-plugins
