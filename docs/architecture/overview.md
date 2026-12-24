@@ -22,6 +22,11 @@ The [advanced HTTP client](../advanced-http.md) uses the same factory authentica
 flow and a bounded transport. It applies the retry policy above physical
 dispatch, with token acquisition and renewal outside the retry loop.
 
+File transfers require a separate transport capability. Multipart streams are
+bounded while read. Download responses stream into an exclusive local temporary
+file, which is published after HTTP and content validation. The existing
+transport interface remains compatible with conventional operations.
+
 `HttpTransportInterface::send(RequestInterface $request, TransportOptions $options): ResponseInterface`
 operates on PSR-7 messages. The default `GuzzleTransport` accepts an optional
 Guzzle client and uses its `send()` method to retain middleware behavior. The

@@ -19,7 +19,8 @@ The replaceable PSR-7 transport and its Guzzle adapter are implemented locally
 and remain unreleased. They preserve the existing API and OAuth profiles.
 See the [transport architecture](../architecture/overview.md#http-transport).
 
-Next, add multipart uploads and bounded streaming downloads, including ZIP handling. Public request simulation remains a separate delivery.
+Multipart uploads, bounded streaming downloads and optional ZIP validation are
+under local validation. Public request simulation remains a separate delivery.
 
 ## 3. Laravel integrations
 

@@ -86,4 +86,49 @@ transport, includes the first attempt and sleeps, and excludes OAuth token
 acquisition and locks. The last effective failure is returned when time or
 attempts run out.
 
-Multipart, downloads and the public test fake remain planned.
+## File transfers
+
+```php
+$result = Mautic::on('secondary')->http()
+    ->attachFile('file', $zipPath)
+    ->post('themes/new');
+
+$download = Mautic::http()->validateZip()
+    ->download('themes/blank', $destination);
+```
+
+`attach()` accepts binary strings, PHP stream resources and PSR-7 streams.
+`attachFile()` opens local files when the request runs. Both select multipart
+automatically. Multipart supports POST, PUT and PATCH, repeated attachment names,
+and ordinary form fields. The caller retains ownership of supplied streams.
+The request consumes them from their current cursor, so reusing a builder with
+a consumed stream may send different bytes. Internally opened files are closed
+by the package.
+
+The upload limit includes the complete multipart body. Downloads count decoded
+bytes written to disk. Both default to 100 MiB and 120 seconds. The limit can be
+reduced in `mautic.http.upload.max_bytes` or `mautic.http.download.max_bytes`,
+in the connection's `http` settings, or per operation via `maxUploadBytes()` and
+the `maxBytes` download argument. The corresponding `timeout` settings apply
+to transfers, with the builder's explicit timeout taking precedence.
+Transfers ignore inherited retry policies and reject explicit retries.
+
+Downloads require a complete HTTP 200 response. Use `allowJson()` for a JSON
+file or `accept('text/html')` for HTML. Use `validateZip()` for optional
+structural ZIP validation with `ext-zip` before publication. Structural
+validation checks the archive format. The caller owns any later extraction and
+handling of its contents.
+
+Supply a local destination in an existing writable directory under your
+control. The client writes a temporary file in that directory and publishes it
+only after transfer and validation complete. By default publication requires
+filesystem support for hard links, which prevent a concurrent writer from
+silently overwriting a destination. With `overwrite: true`, publication relies
+on a same-directory rename and fails if the platform rejects replacement.
+`MauticDownloadResponse` exposes the path, byte count and safe HTTP metadata.
+The published file belongs to the caller.
+
+The default adapter uses cURL. A replacement must implement
+`FileTransferTransportInterface` and honor its streaming and limit guarantees.
+Local transfer failures use `FileTransferException` or its specialized types.
+Response size violations remain `ResponseSizeExceededException`.
