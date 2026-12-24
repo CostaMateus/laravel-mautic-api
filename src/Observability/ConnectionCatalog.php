@@ -54,7 +54,7 @@ final class ConnectionCatalog implements ConnectionCatalogInterface
             }
 
             $connection = $connections[ $name ];
-            $version = $connection[ 'version' ] ?? $this->config->get('mautic.version');
+            $version = $connection[ 'version' ] ?? null;
             $method = match ($version) {
                 'BasicAuth' => AuthenticationMethod::Basic,
                 'OAuth2' => match ($connection[ 'grant_type' ] ?? 'authorization_code') {

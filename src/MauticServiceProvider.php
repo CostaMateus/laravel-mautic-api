@@ -33,6 +33,7 @@ class MauticServiceProvider extends ServiceProvider
         $this->mergeConfigFrom( __DIR__."/config/mautic.php", "mautic" );
         $this->app->singletonIf(HttpTransportInterface::class, GuzzleTransport::class);
         $this->app->singleton(Observability\ConnectionCatalog::class);
+        $this->app->singleton(Observability\ObserverDispatcher::class);
         $this->app->alias(Observability\ConnectionCatalog::class, Observability\Contracts\ConnectionCatalogInterface::class);
         $this->registerFactory( $this->app );
         $this->registerManager( $this->app );
