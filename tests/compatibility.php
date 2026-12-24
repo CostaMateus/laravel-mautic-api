@@ -1742,6 +1742,57 @@ try {
         }
     };
 
+    $tests[ 'observation events are immutable and isolated from failing or recursive consumers' ] = static function () use ($app): void {
+        $config = $app[ 'config' ];
+        $original = $config->get('mautic');
+        try {
+            $config->set('mautic.observability.enabled', true);
+            $connection = new \CostaMateus\Mautic\Observability\Data\ConnectionDescriptor(
+                'primary', \CostaMateus\Mautic\Observability\Enums\AuthenticationMethod::Basic, true);
+            $event = new \CostaMateus\Mautic\Observability\Events\OperationCompleted(
+                $connection, '123e4567-e89b-42d3-a456-426614174000',
+                \CostaMateus\Mautic\Observability\Enums\Source::Real, 10,
+                \CostaMateus\Mautic\Observability\Enums\OperationType::Legacy,
+                \CostaMateus\Mautic\Observability\Enums\Resource::Generic,
+                \CostaMateus\Mautic\Observability\Enums\HttpMethod::Get,
+                \CostaMateus\Mautic\Observability\Enums\Outcome::Success, 200, null, 1);
+            $serialized = json_decode(json_encode($event, JSON_THROW_ON_ERROR), true, flags: JSON_THROW_ON_ERROR);
+            check(count($serialized) === 15 && $serialized[ 'schema_version' ] === 1
+                && $serialized[ 'connection_id' ] === 'primary' && $serialized[ 'http_status' ] === 200
+                && $serialized[ 'source' ] === 'real', 'Unexpected observation schema');
+            check((new ReflectionClass($event))->isReadOnly(), 'Event is mutable');
+            $dispatcher = new \CostaMateus\Mautic\Observability\ObserverDispatcher($app, $config);
+            $observer = new class($dispatcher, $event) implements \CostaMateus\Mautic\Observability\Contracts\ObservationObserverInterface {
+                public int $count = 0;
+                public function __construct(private object $dispatcher, private object $event) {}
+                public function observe(\CostaMateus\Mautic\Observability\Events\OperationCompleted|\CostaMateus\Mautic\Observability\Events\TransportAttemptCompleted|\CostaMateus\Mautic\Observability\Events\AuthenticationCompleted $event): void
+                {
+                    $this->count++;
+                    $this->dispatcher->dispatch($this->event);
+                    throw new RuntimeException('CANARY-exception');
+                }
+            };
+            $recipient = new class implements \CostaMateus\Mautic\Observability\Contracts\ObservationObserverInterface {
+                public int $count = 0;
+                public function observe(\CostaMateus\Mautic\Observability\Events\OperationCompleted|\CostaMateus\Mautic\Observability\Events\TransportAttemptCompleted|\CostaMateus\Mautic\Observability\Events\AuthenticationCompleted $event): void
+                {
+                    $this->count++;
+                }
+            };
+            $app->instance('test.observer.throwing', $observer);
+            $app->instance('test.observer.recipient', $recipient);
+            $dispatcher->register('test.observer.throwing');
+            $dispatcher->register('test.observer.recipient');
+            $dispatcher->dispatch($event);
+            check($observer->count === 1 && $recipient->count === 1, 'Consumer failure or recursion altered delivery');
+            $config->set('mautic.observability.enabled', false);
+            $dispatcher->dispatch($event);
+            check($recipient->count === 1, 'Disabled observation delivered an event');
+        } finally {
+            $config->set('mautic', $original);
+        }
+    };
+
     $results = [];
     $failures = 0;
     foreach ($tests as $name => $test) {
