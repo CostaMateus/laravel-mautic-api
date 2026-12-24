@@ -2,8 +2,8 @@
 
 namespace CostaMateus\Mautic\Observability;
 
-use CostaMateus\Mautic\Observability\Enums\{ErrorCategory, HttpMethod, OperationType, Outcome, Resource, Source};
-use CostaMateus\Mautic\Observability\Events\{ObservationEvent, OperationCompleted, TransportAttemptCompleted};
+use CostaMateus\Mautic\Observability\Enums\{AuthenticationAction, ErrorCategory, HttpMethod, OperationType, Outcome, Resource, Source};
+use CostaMateus\Mautic\Observability\Events\{AuthenticationCompleted, ObservationEvent, OperationCompleted, TransportAttemptCompleted};
 use Illuminate\Contracts\Config\Repository;
 use Psr\Http\Message\ResponseInterface;
 use GuzzleHttp\Exception\{ConnectException, RequestException, GuzzleException};
@@ -129,6 +129,37 @@ final class ObservationRuntime
             } catch (\Throwable) {
                 // Fail open.
             }
+        }
+    }
+
+    public function authentication(
+        string $connection,
+        AuthenticationAction $action,
+        Outcome $outcome,
+        ?int $status,
+        ?ErrorCategory $category,
+        int $started,
+    ): void {
+        try {
+            if ($this->dispatcher->delivering()) {
+                return;
+            }
+            $descriptor = $this->catalog->descriptor($connection);
+            $scope = $this->scope();
+            if ($descriptor === null || ($scope !== null && ($scope->source !== Source::Real
+                || $scope->connection->connectionId !== $descriptor->connectionId))) {
+                return;
+            }
+            $event = new AuthenticationCompleted($descriptor, $scope?->id, Source::Real,
+                self::elapsed($started), $action, $outcome, $status,
+                $category ?? ($outcome === Outcome::Failure ? self::statusCategory($status) ?? ErrorCategory::Authentication : null));
+            if ($scope === null) {
+                $this->dispatcher->dispatch($event);
+            } elseif (count($scope->events) < 64) {
+                $scope->events[] = $event;
+            }
+        } catch (\Throwable) {
+            // Authentication behavior must not depend on observations.
         }
     }
 

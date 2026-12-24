@@ -216,6 +216,9 @@ class Mautic extends AbstractManager
         $consumer = $this->factory->latestToken($config);
         if ($consumer && $this->factory->checkExpirationTime($consumer->expires)) {
             $consumer = $this->factory->renew($config);
+        } elseif ($consumer instanceof MauticConsumer) {
+            $this->observability?->authentication($connection, Observability\Enums\AuthenticationAction::TokenReused,
+                Observability\Enums\Outcome::Success, null, null, hrtime(true));
         }
         if (!$consumer instanceof MauticConsumer) {
             if (($config[ '_mautic_response' ] ?? null) === ResponseInterface::class) {
