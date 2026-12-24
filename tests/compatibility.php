@@ -1843,7 +1843,30 @@ try {
             $manager->requestOn('basic', 'GET', 'contacts/private');
             check(count($observer->events) === 4
                 && $observer->events[ 3 ]->source === \CostaMateus\Mautic\Observability\Enums\Source::Simulated
-                && $transport->calls === 2, 'Fake observation called the real transport or lost its source');
+                && $transport->calls === 2, 'Fake observation called the real transport or lost its source'); 
+            $observer->events = [];
+            $manager->fake([ 'GET contacts/123' => $manager->jsonResponse([ 'invalid' => true ]) ]);
+            try {
+                $manager->on('basic')->contacts()->get(123);
+                throw new RuntimeException('Malformed typed response was accepted');
+            } catch (\CostaMateus\Mautic\Exceptions\InvalidResponseException) {}
+            check(count($observer->events) === 2
+                && $observer->events[ 0 ]->httpStatus === 200
+                && $observer->events[ 1 ]->httpStatus === 200
+                && $observer->events[ 1 ]->outcome === \CostaMateus\Mautic\Observability\Enums\Outcome::Failure
+                && $observer->events[ 1 ]->errorCategory === \CostaMateus\Mautic\Observability\Enums\ErrorCategory::InvalidResponse,
+                'Typed validation was not included in the operation outcome');
+
+            $observer->events = [];
+            $manager->fake([
+                'GET retry' => $manager->sequence([ $manager->response('', 503), $manager->response('ok', 200) ]),
+            ]);
+            check($manager->httpFor('basic')->retry(2)->get('retry')->body() === 'ok', 'Retry result changed');
+            check(count($observer->events) === 3 && $observer->events[ 0 ]->httpStatus === 503
+                && $observer->events[ 1 ]->httpStatus === 200 && $observer->events[ 2 ]->attemptCount === 2
+                && $observer->events[ 0 ]->operationId === $observer->events[ 2 ]->operationId
+                && $observer->events[ 1 ]->operationId === $observer->events[ 2 ]->operationId,
+                'Retries were not correlated to exactly one operation');
         } finally {
             Application::setInstance($app);
         }
