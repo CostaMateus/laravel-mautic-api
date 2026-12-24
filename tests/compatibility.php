@@ -1793,6 +1793,62 @@ try {
         }
     };
 
+    $tests[ 'legacy observations report real status without exposing endpoints or interpreting JSON integers' ] = static function () use ($root, $app): void {
+        $isolated = new Application($root);
+        $isolated->instance('config', new Repository());
+        $isolated->instance('files', new Filesystem());
+        $transport = new class implements \CostaMateus\Mautic\Contracts\HttpTransportInterface {
+            public int $calls = 0;
+            public function send(\Psr\Http\Message\RequestInterface $request, \CostaMateus\Mautic\Http\TransportOptions $options): \Psr\Http\Message\ResponseInterface
+            {
+                $this->calls++;
+                return new \GuzzleHttp\Psr7\Response(200, [], '401');
+            }
+        };
+        $observer = new class implements \CostaMateus\Mautic\Observability\Contracts\ObservationObserverInterface {
+            public array $events = [];
+            public function observe(\CostaMateus\Mautic\Observability\Events\OperationCompleted|\CostaMateus\Mautic\Observability\Events\TransportAttemptCompleted|\CostaMateus\Mautic\Observability\Events\AuthenticationCompleted $event): void
+            {
+                $this->events[] = $event;
+            }
+        };
+        try {
+            $isolated->instance(\CostaMateus\Mautic\Contracts\HttpTransportInterface::class, $transport);
+            $isolated->register(MauticServiceProvider::class);
+            $isolated[ 'config' ]->set('mautic.connections.basic', [
+                'version' => 'BasicAuth', 'baseUrl' => 'https://example.test',
+                'username' => 'CANARY-user', 'password' => 'CANARY-password',
+            ]);
+            $isolated[ 'config' ]->set('mautic.observability.connections', [ 'basic' => 'public-basic' ]);
+            $isolated->instance('test.observer', $observer);
+            $isolated->make(\CostaMateus\Mautic\Observability\ObserverDispatcher::class)->register('test.observer');
+            $manager = $isolated->make('mautic');
+            check($manager->requestOn('basic', 'GET', 'contacts/CANARY-id') === 401, 'Legacy return changed');
+            check($observer->events === [], 'Disabled observations were emitted');
+            $isolated[ 'config' ]->set('mautic.observability.enabled', true);
+            check($manager->requestOn('basic', 'GET', 'contacts/CANARY-id') === 401, 'Legacy return changed');
+            check(count($observer->events) === 2, 'Expected one transport attempt and one operation');
+            [ $attempt, $operation ] = $observer->events;
+            check($attempt instanceof \CostaMateus\Mautic\Observability\Events\TransportAttemptCompleted
+                && $operation instanceof \CostaMateus\Mautic\Observability\Events\OperationCompleted
+                && $attempt->operationId === $operation->operationId
+                && $operation->httpStatus === 200 && $operation->attemptCount === 1
+                && $operation->outcome === \CostaMateus\Mautic\Observability\Enums\Outcome::Success,
+                'Actual HTTP status or correlation was lost');
+            check(!str_contains(json_encode($observer->events, JSON_THROW_ON_ERROR), 'CANARY'), 'Sensitive data escaped observations');
+            $manager->fake([ 'GET contacts/private' => $manager->response('401', 200) ]);
+            $manager->requestOn('basic', 'GET', 'contacts/private');
+            check(count($observer->events) === 2, 'Fake was observed without opt-in');
+            $isolated[ 'config' ]->set('mautic.observability.observe_fakes', true);
+            $manager->requestOn('basic', 'GET', 'contacts/private');
+            check(count($observer->events) === 4
+                && $observer->events[ 3 ]->source === \CostaMateus\Mautic\Observability\Enums\Source::Simulated
+                && $transport->calls === 2, 'Fake observation called the real transport or lost its source');
+        } finally {
+            Application::setInstance($app);
+        }
+    };
+
     $results = [];
     $failures = 0;
     foreach ($tests as $name => $test) {
