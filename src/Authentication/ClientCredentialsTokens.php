@@ -54,6 +54,9 @@ class ClientCredentialsTokens
                 $outcome = Outcome::Success;
                 return $entry[ 'token' ];
             }
+            if ($entry) {
+                $this->markInvalidated($name);
+            }
             unset($this->tokens[ $name ]);
 
             try {
@@ -74,7 +77,9 @@ class ClientCredentialsTokens
                             disableProxy: isset($options[ 'proxy' ])),
                     );
                 }
-            } catch (GuzzleException) {
+            } catch (GuzzleException $failure) {
+                $status = ObservationRuntime::errorStatus($failure);
+                $category = ObservationRuntime::errorCategory($failure);
                 throw new MauticException('Mautic Client Credentials token endpoint could not be reached.');
             }
 
@@ -121,10 +126,21 @@ class ClientCredentialsTokens
             if ($token === null) {
                 unset($this->invalidated[ $name ]);
             } elseif ($present) {
-                $this->invalidated[ $name ] = true;
+                $this->markInvalidated($name);
                 $this->observability?->authentication($name, AuthenticationAction::TokenInvalidated, Outcome::Success, null, null, hrtime(true));
             }
         }
+    }
+
+    private function markInvalidated(string $name): void
+    {
+        if ($this->observability === null) {
+            return;
+        }
+        if (count($this->invalidated) >= 128 && !isset($this->invalidated[ $name ])) {
+            array_shift($this->invalidated);
+        }
+        $this->invalidated[ $name ] = true;
     }
 
     /** @return array{string, array<string, mixed>} */

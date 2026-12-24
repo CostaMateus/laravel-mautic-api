@@ -17,7 +17,7 @@ abstract class Resource
 
     public function get(int $id): MauticResponse
     {
-        return $this->entity('get', 'GET', static::NAME.'/'.$this->id($id), null, [ 200 ]);
+        return $this->observe('GET', fn () => $this->entity('get', 'GET', static::NAME.'/'.$this->id($id), null, [ 200 ]));
     }
 
     public function getList(
@@ -62,22 +62,22 @@ abstract class Resource
 
     public function create(#[\SensitiveParameter] array $data): MauticResponse
     {
-        return $this->entity('create', 'POST', static::NAME.'/new', $this->payload($data), [ 201 ]);
+        return $this->observe('POST', fn () => $this->entity('create', 'POST', static::NAME.'/new', $this->payload($data), [ 201 ]));
     }
 
     public function update(int $id, #[\SensitiveParameter] array $data): MauticResponse
     {
-        return $this->entity('update', 'PATCH', static::NAME.'/'.$this->id($id).'/edit', $this->payload($data), [ 200 ]);
+        return $this->observe('PATCH', fn () => $this->entity('update', 'PATCH', static::NAME.'/'.$this->id($id).'/edit', $this->payload($data), [ 200 ]));
     }
 
     public function replace(int $id, #[\SensitiveParameter] array $data): MauticResponse
     {
-        return $this->entity('replace', 'PUT', static::NAME.'/'.$this->id($id).'/edit', $this->payload($data), [ 200, 201 ]);
+        return $this->observe('PUT', fn () => $this->entity('replace', 'PUT', static::NAME.'/'.$this->id($id).'/edit', $this->payload($data), [ 200, 201 ]));
     }
 
     public function delete(int $id): MauticResponse
     {
-        return $this->entity('delete', 'DELETE', static::NAME.'/'.$this->id($id).'/delete', null, [ 200, 204 ]);
+        return $this->observe('DELETE', fn () => $this->entity('delete', 'DELETE', static::NAME.'/'.$this->id($id).'/delete', null, [ 200, 204 ]));
     }
 
     protected function id(int $id): int
@@ -100,18 +100,16 @@ abstract class Resource
 
     private function entity(string $operation, string $method, #[\SensitiveParameter] string $path, #[\SensitiveParameter] ?array $body, array $expected): MauticResponse
     {
-        return $this->observe($method, function () use ($operation, $method, $path, $body, $expected): MauticResponse {
-            [ $raw, $status ] = $this->exchange($operation, $method, $path, $body, $expected);
-            $data = $raw[ static::ENTITY ] ?? null;
-            if ($operation === 'delete' && !array_key_exists(static::ENTITY, $raw)) {
-                $data = $raw;
-            }
-            if (!is_array($data) || (array_is_list($data) && $operation !== 'delete')) {
-                throw $this->invalid($operation, $status);
-            }
+        [ $raw, $status ] = $this->exchange($operation, $method, $path, $body, $expected);
+        $data = $raw[ static::ENTITY ] ?? null;
+        if ($operation === 'delete' && !array_key_exists(static::ENTITY, $raw)) {
+            $data = $raw;
+        }
+        if (!is_array($data) || (array_is_list($data) && $operation !== 'delete')) {
+            throw $this->invalid($operation, $status);
+        }
 
-            return $this->response($data, $raw, $status, $operation);
-        });
+        return $this->response($data, $raw, $status, $operation);
     }
 
     protected function observe(string $method, #[\SensitiveParameter] callable $operation): mixed

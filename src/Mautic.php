@@ -244,7 +244,10 @@ class Mautic extends AbstractManager
     /** @internal */
     public function httpFor(string $connection): \CostaMateus\Mautic\Http\PendingRequest
     {
-        return new \CostaMateus\Mautic\Http\PendingRequest($connection, $this->advancedHttp(...));
+        return new \CostaMateus\Mautic\Http\PendingRequest($connection, $this->advancedHttp(...), observe:
+            fn (Observability\Enums\OperationType $type, string $method, callable $operation) =>
+                $this->observability === null ? $operation() : $this->observability->run($connection, $type,
+                    Observability\Enums\Resource::Generic, $method, $this->requestFake !== null, $operation));
     }
 
     private function advancedHttp(string $connection, string $method, #[\SensitiveParameter] string $endpoint,
@@ -263,12 +266,7 @@ class Mautic extends AbstractManager
                 $download?->close();
             }
         };
-        $execute = fn () => $this->requestFake === null ? $operation() : $this->requestFake->run($operation);
-        $type = $upload !== null ? Observability\Enums\OperationType::Upload
-            : ($download !== null ? Observability\Enums\OperationType::Download : Observability\Enums\OperationType::AdvancedHttp);
-        return $this->observability === null ? $execute()
-            : $this->observability->run($connection, $type, Observability\Enums\Resource::Generic,
-                $method, $this->requestFake !== null, $execute);
+        return $this->requestFake === null ? $operation() : $this->requestFake->run($operation);
     }
 
     private function executeAdvanced(string $connection, string $method, #[\SensitiveParameter] string $endpoint,
@@ -428,6 +426,7 @@ class Mautic extends AbstractManager
         }
 
         $status = $response->getStatusCode();
+        $this->observability?->responseStatus($status);
         $payload = (string) $response->getBody();
         $raw = json_decode($payload, true);
         if (!in_array($status, $expected, true) || (is_array($raw) && !empty($raw[ 'errors' ]))) {

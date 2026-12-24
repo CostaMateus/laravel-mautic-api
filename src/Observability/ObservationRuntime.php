@@ -163,6 +163,18 @@ final class ObservationRuntime
         }
     }
 
+    /** @internal Record actual PSR metadata even if an overriding factory bypassed attempt instrumentation. */
+    public function responseStatus(int $status): void
+    {
+        $scope = $this->scope();
+        if ($scope !== null && $scope->attempts === 0) {
+            $scope->status = self::validStatus($status);
+            $scope->error = self::statusCategory($scope->status);
+            $scope->outcome = $scope->error !== null ? Outcome::Failure
+                : ($scope->status !== null && $scope->status >= 200 && $scope->status < 300 ? Outcome::Success : Outcome::Unknown);
+        }
+    }
+
     public function invalidResponse(): void
     {
         $scope = $this->scope();
@@ -177,7 +189,8 @@ final class ObservationRuntime
         return intdiv(max(0, hrtime(true) - $start), 1000000);
     }
 
-    private static function errorStatus(#[\SensitiveParameter] \Throwable $error): ?int
+    /** @internal */
+    public static function errorStatus(#[\SensitiveParameter] \Throwable $error): ?int
     {
         try {
             if ($error instanceof RequestException) {
@@ -211,10 +224,13 @@ final class ObservationRuntime
         };
     }
 
-    private static function errorCategory(#[\SensitiveParameter] \Throwable $error): ?ErrorCategory
+    /** @internal */
+    public static function errorCategory(#[\SensitiveParameter] \Throwable $error): ?ErrorCategory
     {
         $status = self::statusCategory(self::errorStatus($error));
-        if ($status !== null) {
+        // A precise package exception is more informative than a generic status.
+        if ($status !== null && $status !== ErrorCategory::Unknown
+            && !$error instanceof Errors\MauticException) {
             return $status;
         }
         try {
@@ -239,7 +255,7 @@ final class ObservationRuntime
             $error instanceof Errors\EmailSendException => ErrorCategory::Validation,
             $error instanceof GuzzleException => ErrorCategory::Transport,
             $error instanceof \InvalidArgumentException => ErrorCategory::Configuration,
-            default => null,
+            default => $status,
         };
     }
 }
