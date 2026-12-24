@@ -12,6 +12,8 @@
 
 ### Added
 
+- Add connection-scoped request fakes with reusable responses, sequences, recorded requests, assertions, and simulated file transfers.
+
 - Add bounded multipart uploads, streaming downloads, and optional ZIP validation to the advanced HTTP client.
 
 - Add an immutable advanced HTTP client with generic responses, bounded transfers, and opt-in retries for GET and HEAD.

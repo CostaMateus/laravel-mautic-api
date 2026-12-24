@@ -10,7 +10,9 @@ The service provider registers the facade, connection manager, factory, and OAut
 | Implemented locally, unreleased | Typed Contacts and Emails share existing authentication and HTTP transport while retaining actual response status. |
 | Implemented locally, unreleased | A replaceable PSR-7 transport handles package-owned API calls and OAuth token exchanges. |
 | Implemented locally, unreleased | Advanced HTTP with generic responses, bounded transfers and opt-in retries for GET and HEAD. |
-| Planned | Multipart, file downloads, public request simulation and optional Laravel integrations. See the [roadmap](../roadmap/technical-roadmap.md). |
+| Integrated, unreleased | Bounded multipart uploads, streaming file downloads and optional ZIP validation. |
+| Implemented locally, unreleased | [Request fakes](../request-fakes.md) intercept managed operations before authentication and reuse response and file processing. |
+| Planned | Optional Laravel integrations. See the [roadmap](../roadmap/technical-roadmap.md). |
 
 The connection identity combines the configured name, base URL, and OAuth client identifier. The native PHP session binds authorization to that identity. When the route uses Laravel session middleware, the callback also checks the initiating Laravel session and user. The application is responsible for authorizing the registration route. See [administrative setup](../../README.md#protect-the-oauth-registration-route). Token refresh rechecks storage after acquiring a connection-specific lock. Workers on different hosts sharing a token table need the same shared atomic lock store. [Laravel atomic locks](https://laravel.com/docs/12.x/cache#atomic-locks)
 
