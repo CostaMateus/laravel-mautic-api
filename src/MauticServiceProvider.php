@@ -34,6 +34,7 @@ class MauticServiceProvider extends ServiceProvider
         $this->app->singletonIf(HttpTransportInterface::class, GuzzleTransport::class);
         $this->app->singleton(Observability\ConnectionCatalog::class);
         $this->app->singleton(Observability\ObserverDispatcher::class);
+        $this->app->singleton(Observability\ObservationRuntime::class);
         $this->app->alias(Observability\ConnectionCatalog::class, Observability\Contracts\ConnectionCatalogInterface::class);
         $this->registerFactory( $this->app );
         $this->registerManager( $this->app );
@@ -65,7 +66,7 @@ class MauticServiceProvider extends ServiceProvider
     {
         $app->singleton( "mautic.factory", static function ($app)
         {
-            return new Factories\MauticFactory($app->make(HttpTransportInterface::class));
+            return new Factories\MauticFactory($app->make(HttpTransportInterface::class), $app->make(Observability\ObservationRuntime::class));
         } );
 
         $app->alias( "mautic.factory", "CostaMateus\Mautic\Factories\MauticFactory" );
@@ -85,7 +86,7 @@ class MauticServiceProvider extends ServiceProvider
             $config = $app[ "config" ];
             $factory = $app[ "mautic.factory" ];
 
-            return new Mautic( $config, $factory, $app->make(Http\AdvancedHttp::class) );
+            return new Mautic( $config, $factory, $app->make(Http\AdvancedHttp::class), $app->make(Observability\ObservationRuntime::class) );
         } );
 
         $app->alias( "mautic", "CostaMateus\Mautic\Mautic" );

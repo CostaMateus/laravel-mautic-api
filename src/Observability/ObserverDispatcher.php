@@ -23,6 +23,14 @@ final class ObserverDispatcher
     }
 
     /** @internal */
+    public function delivering(): bool
+    {
+        $fiber = \Fiber::getCurrent();
+        $key = $fiber === null ? 0 : spl_object_id($fiber);
+        return isset($this->active[ $key ]);
+    }
+
+    /** @internal */
     public function dispatch(OperationCompleted|TransportAttemptCompleted|AuthenticationCompleted $event): void
     {
         $fiber = \Fiber::getCurrent();

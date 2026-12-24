@@ -22,7 +22,13 @@ class MauticFactory
 {
     private ?ClientCredentialsTokens $clientCredentials = null;
 
-    public function __construct(private ?HttpTransportInterface $transport = null) {}
+    public function __construct(private ?HttpTransportInterface $transport = null, private ?\CostaMateus\Mautic\Observability\ObservationRuntime $observability = null) {}
+
+    private function sendObservedRequest(HttpRequest $request, TransportOptions $options): ResponseInterface
+    {
+        $send = fn () => $this->transport()->send($request, $options);
+        return $this->observability === null ? $send() : $this->observability->attempt($send);
+    }
 
     private function transport(): HttpTransportInterface
     {
@@ -160,17 +166,21 @@ class MauticFactory
         $request = new HttpRequest($method === null ? null : strtoupper($method), $url, $headers,
             empty($body) ? null : http_build_query($body, '', '&'));
         if ($typed) {
-            return $this->transport()->send($request, $options);
+            return $this->sendObservedRequest($request, $options);
         }
 
         try {
-            $response = $this->transport()->send($request, $options);
+            $response = $this->sendObservedRequest($request, $options);
 
             if ($clientCredentials && $response->getStatusCode() >= 300) {
                 return $response->getStatusCode();
             }
 
-            return json_decode($response->getBody(), true);
+            $decoded = json_decode($response->getBody(), true);
+            if (json_last_error() !== JSON_ERROR_NONE) {
+                $this->observability?->invalidResponse();
+            }
+            return $decoded;
         } catch (ClientException $e) {
             return $e->getResponse()->getStatusCode();
         } catch (GuzzleException $e) {

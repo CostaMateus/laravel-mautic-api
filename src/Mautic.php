@@ -119,7 +119,7 @@ class Mautic extends AbstractManager
      *
      * @return void
      */
-    public function __construct( Repository $config, MauticFactory $factory, private ?\CostaMateus\Mautic\Http\AdvancedHttp $advanced = null )
+    public function __construct( Repository $config, MauticFactory $factory, private ?\CostaMateus\Mautic\Http\AdvancedHttp $advanced = null, private ?Observability\ObservationRuntime $observability = null )
     {
         parent::__construct( $config );
 
@@ -153,7 +153,10 @@ class Mautic extends AbstractManager
 
     public function requestOn(string $connection, ?string $method = null, ?string $endpoints = null, ?array $body = null)
     {
-        return $this->dispatchRequest($connection, $this->getConnectionConfig($connection), $method, $endpoints, $body);
+        $operation = fn () => $this->dispatchRequest($connection, $this->getConnectionConfig($connection), $method, $endpoints, $body);
+        return $this->observability === null ? $operation()
+            : $this->observability->run($connection, Observability\Enums\OperationType::Legacy,
+                Observability\Enums\Resource::Generic, $method, $this->requestFake !== null, $operation);
     }
 
     private function dispatchRequest(string $connection, #[\SensitiveParameter] array $config, ?string $method, ?string $endpoints,
@@ -165,10 +168,11 @@ class Mautic extends AbstractManager
             $clientCredentials = ($config[ 'version' ] ?? null) === 'OAuth2'
                 && MauticFactory::oauthGrant($config) === 'client_credentials';
             try {
-                $response = $fake->run(fn () => $this->simulatedResponse($fake, $connection,
+                $send = fn () => $fake->run(fn () => $this->simulatedResponse($fake, $connection,
                     new Request(strtoupper($method ?? 'GET'), 'https://mautic.invalid',
                         $body === null ? [] : [ 'Content-Type' => 'application/x-www-form-urlencoded' ]),
                     $endpoints ?? '', $body, $body === null ? 'none' : 'form', bin2hex(random_bytes(12)), 1));
+                $response = $this->observability === null ? $send() : $this->observability->attempt($send);
             } catch (GuzzleException $failure) {
                 if (!$typed && $clientCredentials) {
                     throw new MauticException('Mautic Client Credentials API request failed.');
@@ -186,7 +190,11 @@ class Mautic extends AbstractManager
                 if (($clientCredentials && $status >= 300) || ($status >= 400 && $status < 500)) {
                     return $status;
                 }
-                return json_decode((string) $response->getBody(), true);
+                $decoded = json_decode((string) $response->getBody(), true);
+                if (json_last_error() !== JSON_ERROR_NONE) {
+                    $this->observability?->invalidResponse();
+                }
+                return $decoded;
             } finally {
                 $response->getBody()->close();
             }
