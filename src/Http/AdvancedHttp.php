@@ -133,7 +133,10 @@ final class AdvancedHttp
                     default => Errors\TransportException::class,
                 };
                 $error = $class::forOperation('Mautic API communication failed.', $connection, $endpoint, $method, $status ?: null);
-            } catch (\Throwable) {
+            } catch (\Throwable $failure) {
+                if ($transport instanceof \CostaMateus\Mautic\Testing\FakeTransport) {
+                    throw $failure;
+                }
                 throw Errors\TransportException::forOperation('Mautic API transport failed.', $connection, $endpoint, $method);
             }
             if (!$eligible || $attempt >= $attempts) {

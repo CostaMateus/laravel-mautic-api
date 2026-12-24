@@ -20,9 +20,9 @@ class MauticController extends Controller
         if ($connection !== null && (!is_string($connection) || $connection === '')) {
             return new Response('Invalid Mautic connection.', 400);
         }
-        $factory = Mautic::getFactory();
-
         try {
+            Mautic::requireRealAuthorization();
+            $factory = Mautic::getFactory();
             if (isset($query[ 'state' ]) || isset($query[ 'code' ]) || isset($query[ 'error' ])) {
                 $factory->completeAuthorization($query, $connection);
 
