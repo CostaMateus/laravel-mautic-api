@@ -29,33 +29,35 @@ abstract class Resource
         ?bool $publishedOnly = null,
         ?bool $minimal = null,
     ): MauticCollectionResponse {
-        $orderByDir = $orderByDir === null ? null : strtolower($orderByDir);
-        if ($start < 0 || ($limit !== null && $limit < 1)
-            || ($orderByDir !== null && !in_array($orderByDir, [ 'asc', 'desc' ], true))) {
-            throw new InvalidArgumentException('Invalid Mautic pagination or sort direction.');
-        }
-        $published = $publishedOnly;
-        $query = array_filter(
-            compact('search', 'start', 'limit', 'orderBy', 'orderByDir', 'published', 'minimal'),
-            static fn ($value) => $value !== null,
-        );
-        [ $raw, $status ] = $this->exchange('getList', 'GET', static::NAME.'?'.http_build_query($query, '', '&', PHP_QUERY_RFC3986), null, [ 200 ]);
-        $items = $raw[ static::NAME ] ?? null;
-        $total = $raw[ 'total' ] ?? null;
-        if (is_string($total) && ctype_digit($total)) {
-            $digits = ltrim($total, '0') ?: '0';
-            $total = filter_var($digits, FILTER_VALIDATE_INT);
-        }
-        if (!is_array($items) || !is_int($total) || $total < 0) {
-            throw $this->invalid('getList', $status);
-        }
-        foreach ($items as $item) {
-            if (!is_array($item) || array_is_list($item)) {
+        return $this->observe('GET', function () use ($search, $start, $limit, $orderBy, $orderByDir, $publishedOnly, $minimal): MauticCollectionResponse {
+            $orderByDir = $orderByDir === null ? null : strtolower($orderByDir);
+            if ($start < 0 || ($limit !== null && $limit < 1)
+                || ($orderByDir !== null && !in_array($orderByDir, [ 'asc', 'desc' ], true))) {
+                throw new InvalidArgumentException('Invalid Mautic pagination or sort direction.');
+            }
+            $published = $publishedOnly;
+            $query = array_filter(
+                compact('search', 'start', 'limit', 'orderBy', 'orderByDir', 'published', 'minimal'),
+                static fn ($value) => $value !== null,
+            );
+            [ $raw, $status ] = $this->exchange('getList', 'GET', static::NAME.'?'.http_build_query($query, '', '&', PHP_QUERY_RFC3986), null, [ 200 ]);
+            $items = $raw[ static::NAME ] ?? null;
+            $total = $raw[ 'total' ] ?? null;
+            if (is_string($total) && ctype_digit($total)) {
+                $digits = ltrim($total, '0') ?: '0';
+                $total = filter_var($digits, FILTER_VALIDATE_INT);
+            }
+            if (!is_array($items) || !is_int($total) || $total < 0) {
                 throw $this->invalid('getList', $status);
             }
-        }
+            foreach ($items as $item) {
+                if (!is_array($item) || array_is_list($item)) {
+                    throw $this->invalid('getList', $status);
+                }
+            }
 
-        return new MauticCollectionResponse(array_values($items), $total, $start, $limit, $raw, $status, $this->connection, static::NAME, 'getList');
+            return new MauticCollectionResponse(array_values($items), $total, $start, $limit, $raw, $status, $this->connection, static::NAME, 'getList');
+        });
     }
 
     public function create(#[\SensitiveParameter] array $data): MauticResponse
@@ -98,16 +100,23 @@ abstract class Resource
 
     private function entity(string $operation, string $method, #[\SensitiveParameter] string $path, #[\SensitiveParameter] ?array $body, array $expected): MauticResponse
     {
-        [ $raw, $status ] = $this->exchange($operation, $method, $path, $body, $expected);
-        $data = $raw[ static::ENTITY ] ?? null;
-        if ($operation === 'delete' && !array_key_exists(static::ENTITY, $raw)) {
-            $data = $raw;
-        }
-        if (!is_array($data) || (array_is_list($data) && $operation !== 'delete')) {
-            throw $this->invalid($operation, $status);
-        }
+        return $this->observe($method, function () use ($operation, $method, $path, $body, $expected): MauticResponse {
+            [ $raw, $status ] = $this->exchange($operation, $method, $path, $body, $expected);
+            $data = $raw[ static::ENTITY ] ?? null;
+            if ($operation === 'delete' && !array_key_exists(static::ENTITY, $raw)) {
+                $data = $raw;
+            }
+            if (!is_array($data) || (array_is_list($data) && $operation !== 'delete')) {
+                throw $this->invalid($operation, $status);
+            }
 
-        return $this->response($data, $raw, $status, $operation);
+            return $this->response($data, $raw, $status, $operation);
+        });
+    }
+
+    protected function observe(string $method, #[\SensitiveParameter] callable $operation): mixed
+    {
+        return $this->manager->observeResourceOperation($this->connection, static::NAME, $method, $operation);
     }
 
     protected function exchange(string $operation, string $method, #[\SensitiveParameter] string $path, #[\SensitiveParameter] ?array $body, array $expected): array

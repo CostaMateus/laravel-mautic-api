@@ -7,6 +7,7 @@ use CostaMateus\Mautic\Observability\Events\{ObservationEvent, OperationComplete
 use Illuminate\Contracts\Config\Repository;
 use Psr\Http\Message\ResponseInterface;
 use GuzzleHttp\Exception\{ConnectException, RequestException, GuzzleException};
+use CostaMateus\Mautic\Exceptions as Errors;
 
 /** @internal */
 final class ObservationRuntime
@@ -74,9 +75,13 @@ final class ObservationRuntime
 
             if ($scope !== null) {
                 try {
-                    $this->dispatcher->dispatch(new OperationCompleted($scope->connection, $scope->id, $scope->source,
+                    $terminal = new OperationCompleted($scope->connection, $scope->id, $scope->source,
                         self::elapsed($scope->started), $scope->type, $scope->resource, $scope->method,
-                        $scope->outcome, $scope->status, $scope->error, $scope->attempts ?: null));
+                        $scope->outcome, $scope->status, $scope->error, $scope->attempts ?: null);
+                    foreach ($scope->events as $event) {
+                        $this->dispatcher->dispatch($event);
+                    }
+                    $this->dispatcher->dispatch($terminal);
                 } catch (\Throwable) {
                     // Fail open, including failures during event construction.
                 }
@@ -116,8 +121,11 @@ final class ObservationRuntime
             $scope->error = $category;
             $scope->outcome = $outcome;
             try {
-                $this->dispatcher->dispatch(new TransportAttemptCompleted($scope->connection, $scope->id, $scope->source,
-                    self::elapsed($started), $scope->method, $attempt, $outcome, $status, $category));
+                // Defer delivery until the operation is over so observers cannot consume a retry budget.
+                if (count($scope->events) < 64) {
+                    $scope->events[] = new TransportAttemptCompleted($scope->connection, $scope->id, $scope->source,
+                        self::elapsed($started), $scope->method, $attempt, $outcome, $status, $category);
+                }
             } catch (\Throwable) {
                 // Fail open.
             }
@@ -143,6 +151,9 @@ final class ObservationRuntime
         try {
             if ($error instanceof RequestException) {
                 return $error->getResponse()?->getStatusCode();
+            }
+            if ($error instanceof Errors\MauticException) {
+                return $error->getStatusCode();
             }
         } catch (\Throwable) {
             // A custom exception may not supply usable metadata.
@@ -176,6 +187,16 @@ final class ObservationRuntime
         }
 
         return match (true) {
+            $error instanceof Errors\ConfigurationException => ErrorCategory::Configuration,
+            $error instanceof Errors\AuthenticationException => ErrorCategory::Authentication,
+            $error instanceof Errors\AuthorizationException => ErrorCategory::Authorization,
+            $error instanceof Errors\TimeoutException => ErrorCategory::Timeout,
+            $error instanceof Errors\TransportException => ErrorCategory::Transport,
+            $error instanceof Errors\InvalidResponseException => ErrorCategory::InvalidResponse,
+            $error instanceof Errors\ResponseSizeExceededException => ErrorCategory::ResponseSizeExceeded,
+            $error instanceof Errors\FileTransferException => ErrorCategory::FileTransfer,
+            $error instanceof Errors\ValidationException => ErrorCategory::Validation,
+            $error instanceof Errors\EmailSendException => ErrorCategory::Validation,
             $error instanceof GuzzleException => ErrorCategory::Transport,
             $error instanceof \InvalidArgumentException => ErrorCategory::Configuration,
             default => null,

@@ -9,6 +9,7 @@ use CostaMateus\Mautic\Observability\Enums\{ErrorCategory, HttpMethod, Operation
 final class OperationScope
 {
     public int $attempts = 0;
+    public array $events = [];
     public ?int $status = null;
     public ?ErrorCategory $error = null;
     public Outcome $outcome = Outcome::Unknown;

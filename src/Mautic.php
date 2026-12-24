@@ -260,7 +260,12 @@ class Mautic extends AbstractManager
                 $download?->close();
             }
         };
-        return $this->requestFake === null ? $operation() : $this->requestFake->run($operation);
+        $execute = fn () => $this->requestFake === null ? $operation() : $this->requestFake->run($operation);
+        $type = $upload !== null ? Observability\Enums\OperationType::Upload
+            : ($download !== null ? Observability\Enums\OperationType::Download : Observability\Enums\OperationType::AdvancedHttp);
+        return $this->observability === null ? $execute()
+            : $this->observability->run($connection, $type, Observability\Enums\Resource::Generic,
+                $method, $this->requestFake !== null, $execute);
     }
 
     private function executeAdvanced(string $connection, string $method, #[\SensitiveParameter] string $endpoint,
@@ -331,19 +336,20 @@ class Mautic extends AbstractManager
                 static fn (int $minimum, int $maximum) => $maximum,
                 static fn () => $wallTime,
             );
-            $response = $executor->send($transport, $request, $settings, $proxy, $connection, $endpoint);
+            $response = $executor->send($transport, $request, $settings, $proxy, $connection, $endpoint, $this->observability);
             return $download === null
                 ? $executor->response($response, $connection, $method, $endpoint, $settings[ 'max_response_bytes' ])
                 : $executor->completeDownload($response, $download, $connection, $endpoint);
         }
         $config[ '_mautic_response' ] = ResponseInterface::class;
+        $observation = $this->observability;
         try {
             $response = $this->dispatchRequest($connection, $config, $method, $endpoint, null,
-                static function (#[\SensitiveParameter] ?string $token) use ($executor, $transport, $request, $config, $settings, $proxy, $connection, $endpoint) {
+                static function (#[\SensitiveParameter] ?string $token) use ($executor, $transport, $request, $config, $settings, $proxy, $connection, $endpoint, $observation) {
                     $authorization = $token === null
                         ? 'Basic '.base64_encode($config[ 'username' ].':'.$config[ 'password' ])
                         : 'Bearer '.$token;
-                    return $executor->send($transport, $request->withHeader('Authorization', $authorization), $settings, $proxy, $connection, $endpoint);
+                    return $executor->send($transport, $request->withHeader('Authorization', $authorization), $settings, $proxy, $connection, $endpoint, $observation);
                 });
         } catch (Errors\ConfigurationException|Errors\TransportException|Errors\ResponseSizeExceededException|Errors\AuthenticationException|Errors\AuthorizationException|Errors\FileTransferException $error) {
             throw $error;
@@ -374,6 +380,15 @@ class Mautic extends AbstractManager
     public function emails(): Emails
     {
         return $this->on($this->getDefaultConnection())->emails();
+    }
+
+    /** @internal */
+    public function observeResourceOperation(string $connection, string $resource, string $method, #[\SensitiveParameter] callable $operation): mixed
+    {
+        return $this->observability === null ? $operation()
+            : $this->observability->run($connection, Observability\Enums\OperationType::TypedResource,
+                Observability\Enums\Resource::tryFrom($resource) ?? Observability\Enums\Resource::Generic,
+                $method, $this->requestFake !== null, $operation);
     }
 
     /** @internal */
