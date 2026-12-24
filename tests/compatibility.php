@@ -1098,11 +1098,34 @@ try {
                 'version' => 'OAuth2', 'grant_type' => 'client_credentials', 'baseUrl' => 'https://example.test/mautic',
                 'clientKey' => 'id', 'clientSecret' => 'fixture-secret',
             ]);
+            $observer = new class implements \CostaMateus\Mautic\Observability\Contracts\ObservationObserverInterface {
+                public array $events = [];
+                public function observe(\CostaMateus\Mautic\Observability\Events\OperationCompleted|\CostaMateus\Mautic\Observability\Events\TransportAttemptCompleted|\CostaMateus\Mautic\Observability\Events\AuthenticationCompleted $event): void
+                {
+                    $this->events[] = $event;
+                }
+            };
+            $isolated[ 'config' ]->set('mautic.observability', [
+                'enabled' => true,
+                'connections' => [ 'service' => 'automation' ],
+            ]);
+            $isolated->instance('test.auth.observer', $observer);
+            $isolated->make(\CostaMateus\Mautic\Observability\ObserverDispatcher::class)->register('test.auth.observer');
             $manager = $isolated->make('mautic');
             check($manager->on('service')->contacts()->get(1)->data('id') === 1, 'Typed operation missed the custom transport');
             check($manager->requestOn('service', 'post', 'contacts/1?flag=1', [ 'a' => 'a b' ]) === [ 'contact' => [ 'id' => 1 ] ],
                 'Legacy operation missed the custom transport');
             check(count($transport->calls) === 3, 'Expected one token exchange and two API calls');
+            $auth = array_values(array_filter($observer->events, static fn ($event) =>
+                $event instanceof \CostaMateus\Mautic\Observability\Events\AuthenticationCompleted));
+            check(count($auth) === 2
+                && $auth[ 0 ]->authenticationAction === \CostaMateus\Mautic\Observability\Enums\AuthenticationAction::TokenAcquired
+                && $auth[ 0 ]->httpStatus === 200
+                && $auth[ 1 ]->authenticationAction === \CostaMateus\Mautic\Observability\Enums\AuthenticationAction::TokenReused
+                && $auth[ 1 ]->httpStatus === null
+                && $auth[ 0 ]->operationId !== $auth[ 1 ]->operationId,
+                'Client Credentials acquisition and reuse were not distinguished or correlated');
+            check(!str_contains(json_encode($observer->events, JSON_THROW_ON_ERROR), 'fixture-bearer'), 'Token escaped observations');
             [ [ $token, $tokenOptions ], [ $typed, $typedOptions ], [ $legacy, $legacyOptions ] ] = $transport->calls;
             check($token->getUri()->getPath() === '/mautic/oauth/v2/token' && $token->getMethod() === 'POST'
                 && str_contains((string) $token->getBody(), 'grant_type=client_credentials') && !$token->hasHeader('Authorization'),
