@@ -53,7 +53,7 @@ class MauticFactory
         $token = $tokens->get($config);
         try {
             $result = $operation($token);
-        } catch (\CostaMateus\Mautic\Exceptions\ResponseSizeExceededException|\CostaMateus\Mautic\Exceptions\AuthenticationException $error) {
+        } catch (\CostaMateus\Mautic\Exceptions\ResponseSizeExceededException|\CostaMateus\Mautic\Exceptions\AuthenticationException|\CostaMateus\Mautic\Exceptions\FileTransferException $error) {
             if ($error->getStatusCode() === 401) {
                 $tokens->forget($config[ 'name' ], $token);
             }

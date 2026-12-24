@@ -2,8 +2,10 @@
 
 namespace CostaMateus\Mautic\Http\Transport;
 
-use CostaMateus\Mautic\Contracts\BoundedHttpTransportInterface;
+use CostaMateus\Mautic\Contracts\FileTransferTransportInterface;
 use CostaMateus\Mautic\Exceptions\ResponseSizeExceededException;
+use CostaMateus\Mautic\Exceptions\FileTransferException;
+use CostaMateus\Mautic\Exceptions\DownloadWriteException;
 use CostaMateus\Mautic\Http\TransportOptions;
 use GuzzleHttp\Client;
 use GuzzleHttp\ClientInterface;
@@ -14,7 +16,7 @@ use GuzzleHttp\Psr7\Utils;
 use Psr\Http\Message\RequestInterface;
 use Psr\Http\Message\ResponseInterface;
 
-class GuzzleTransport implements BoundedHttpTransportInterface
+class GuzzleTransport implements FileTransferTransportInterface
 {
     public function __construct(private readonly ?ClientInterface $client = null) {}
 
@@ -24,7 +26,7 @@ class GuzzleTransport implements BoundedHttpTransportInterface
         return $this->client === null && extension_loaded('curl') && function_exists('curl_init');
     }
 
-    public function send(#[\SensitiveParameter] RequestInterface $request, TransportOptions $options): ResponseInterface
+    public function send(#[\SensitiveParameter] RequestInterface $request, #[\SensitiveParameter] TransportOptions $options): ResponseInterface
     {
         $arguments = array_filter([
             'connect_timeout' => $options->connectTimeout,
@@ -42,17 +44,25 @@ class GuzzleTransport implements BoundedHttpTransportInterface
         }
 
         $limit = $options->maxResponseBytes;
-        $body = Utils::streamFor();
+        $body = $options->downloadSink ?? Utils::streamFor();
         $written = 0;
         $exceeded = false;
         $status = null;
         $arguments[ 'sink' ] = FnStream::decorate($body, [
-            'write' => static function (string $chunk) use ($body, $limit, &$written, &$exceeded): int {
-                if (strlen($chunk) > $limit - $written) {
+            'write' => static function (string $chunk) use ($body, $limit, &$written, &$exceeded, &$status, $options): int {
+                $ceiling = $status === 200 ? $limit : min($limit, $options->downloadErrorBytes ?? $limit);
+                if (strlen($chunk) > $ceiling - $written) {
                     $exceeded = true;
                     return 0;
                 }
-                $count = $body->write($chunk);
+                try {
+                    $count = $body->write($chunk);
+                } catch (\Throwable) {
+                    throw new DownloadWriteException('Cannot write the response stream.');
+                }
+                if ($count !== strlen($chunk)) {
+                    throw new DownloadWriteException('Cannot write the response stream.');
+                }
                 $written += $count;
                 return $count;
             },
@@ -61,11 +71,12 @@ class GuzzleTransport implements BoundedHttpTransportInterface
         $arguments[ 'expect' ] = false;
         // Guzzle's cURL handler can otherwise replay failed rewinds internally.
         $arguments[ '_err_message' ] = 'Automatic rewind attempts are disabled for bounded requests.';
-        $arguments[ 'on_headers' ] = static function (ResponseInterface $response) use ($request, $limit, &$status, &$exceeded): void {
+        $arguments[ 'on_headers' ] = static function (ResponseInterface $response) use ($request, $options, $limit, &$status, &$exceeded): void {
             $status = $response->getStatusCode();
             $length = $response->getHeaderLine('Content-Length');
+            $ceiling = $status === 200 ? $limit : min($limit, $options->downloadErrorBytes ?? $limit);
             if ($request->getMethod() !== 'HEAD' && !in_array($status, [ 204, 205, 304 ], true)
-                && !$response->hasHeader('Content-Encoding') && ctype_digit($length) && (float) $length > $limit) {
+                && !$response->hasHeader('Content-Encoding') && ctype_digit($length) && (float) $length > $ceiling) {
                 $exceeded = true;
                 throw new ResponseSizeExceededException('Mautic response exceeded its size limit.', $status);
             }
@@ -77,6 +88,10 @@ class GuzzleTransport implements BoundedHttpTransportInterface
             $body->close();
             if ($exceeded) {
                 throw new ResponseSizeExceededException('Mautic response exceeded its size limit.', $status ?? 0);
+            }
+            if ($error instanceof FileTransferException || $error->getPrevious() instanceof FileTransferException) {
+                $failure = $error instanceof FileTransferException ? $error : $error->getPrevious();
+                throw $failure::forOperation($failure->getMessage(), '', '', $request->getMethod(), $status);
             }
             throw $error;
         }

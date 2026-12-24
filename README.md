@@ -405,6 +405,7 @@ origin cannot be verified. Basic Authentication works without the token table.
 See [Typed Contacts and Emails](docs/typed-resources.md) for the connection-bound resource API, responses, and exceptions.
 
 See the [advanced HTTP client](docs/advanced-http.md) for generic responses, limits, and opt-in retries.
+The same guide covers [multipart uploads and streaming downloads](docs/advanced-http.md#file-transfers).
 Add Mautic Facade in your controller.
 ```php
 use CostaMateus\Mautic\Facades\Mautic;

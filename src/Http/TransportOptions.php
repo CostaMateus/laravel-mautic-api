@@ -14,6 +14,8 @@ final readonly class TransportOptions
         public ?true $verifyTls = null,
         public bool $disableProxy = false,
         public ?int $maxResponseBytes = null,
+        #[\SensitiveParameter] public ?\Psr\Http\Message\StreamInterface $downloadSink = null,
+        public ?int $downloadErrorBytes = null,
     ) {
         if ($maxResponseBytes !== null && $maxResponseBytes < 1) {
             throw new InvalidArgumentException('Response limit must be positive.');
@@ -23,5 +25,12 @@ final readonly class TransportOptions
                 throw new InvalidArgumentException('Transport timeouts must be finite and positive.');
             }
         }
+    }
+
+    public function __debugInfo(): array
+    {
+        $options = get_object_vars($this);
+        unset($options[ 'downloadSink' ]);
+        return $options;
     }
 }

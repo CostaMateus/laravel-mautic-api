@@ -37,6 +37,16 @@ if (PHP_SAPI === 'cli-server') {
             echo $_GET[ 'value' ] ?? 'null';
             return;
         }
+        if (str_ends_with($path, '/multipart')) {
+            $files = array_map(static fn (string $file): string => file_get_contents($file), $_FILES[ 'file' ][ 'tmp_name' ] ?? []);
+            echo json_encode([ 'files' => $files, 'form' => $_POST ]);
+            return;
+        }
+        if (str_ends_with($path, '/archive')) {
+            header('Content-Type: application/zip');
+            echo base64_decode($_GET[ 'bytes' ], true);
+            return;
+        }
         header('Set-Cookie: fixture=private');
         header('Cache-Control: no-cache', false);
         header('Cache-Control: no-store', false);
@@ -1316,6 +1326,98 @@ try {
             }
             check($request->get('contacts')->status() === 200 && $fixture->issued === 2
                 && $fixture->bearers === [ 'Bearer fixture-1', 'Bearer fixture-2', 'Bearer fixture-2' ], 'Client Credentials policy changed');
+        }
+    };
+
+    $tests[ 'file transfers use the default streaming transport and preserve caller resources' ] = static function () use ($app, $address) {
+        $app[ 'config' ]->set('mautic.connections.transfers', [
+            'version' => 'BasicAuth', 'username' => 'fixture', 'password' => 'fixture', 'baseUrl' => 'http://'.$address.'/advanced',
+        ]);
+        $http = $app->make('mautic')->on('transfers')->http();
+        $resource = fopen('php://temp', 'w+b');
+        fwrite($resource, 'skipfixture');
+        fseek($resource, 4);
+        $destination = sys_get_temp_dir().'/mautic-2c-'.bin2hex(random_bytes(12));
+        try {
+            $upload = $http->attach('file[]', $resource, 'fixture.txt', 'text/plain')
+                ->attach('file[]', "second\x00file")->post('multipart', [ 'nested' => [ 'enabled' => false, 'empty' => null ] ]);
+            check($upload->json()->files === [ 'fixture', "second\x00file" ] && $upload->json()->form->nested->enabled === '0'
+                && $upload->json()->form->nested->empty === '' && is_resource($resource) && feof($resource),
+                'Multipart framing, form data or borrowed cursor changed');
+            $pipe = popen(escapeshellarg(PHP_BINARY).' -r '.escapeshellarg("echo 'pipe fixture';"), 'r');
+            check(is_resource($pipe), 'Cannot open the native pipe fixture');
+            try {
+                $upload = $http->attach('file[]', $pipe)->post('multipart');
+                check($upload->json()->files === [ 'pipe fixture' ] && is_resource($pipe),
+                    'Multipart failed to read or preserve the native pipe');
+            } finally {
+                pclose($pipe);
+            }
+            $download = $http->download('bytes', $destination, 64);
+            check($download->bytes() === 64 && file_get_contents($destination) === str_repeat('x', 64), 'Downloaded bytes changed');
+            try {
+                $http->download('bytes', $destination, 64);
+                throw new RuntimeException('Download overwrote an existing file');
+            } catch (\CostaMateus\Mautic\Exceptions\FileTransferException) {}
+            check(file_get_contents($destination) === str_repeat('x', 64), 'Original download was not preserved');
+            $replacement = $http->withQueryParameters([ 'size' => 17 ])->download('compressed', $destination, 17, true);
+            check($replacement->bytes() === 17 && file_get_contents($destination) === str_repeat('x', 17), 'Compressed replacement failed');
+            foreach ([
+                static fn () => $http->download('echo', $destination, overwrite: true),
+                static fn () => $http->validateZip()->download('bytes', $destination, overwrite: true),
+                static fn () => $http->attach('file', 'too large')->maxUploadBytes(1)->post('multipart'),
+            ] as $reject) {
+                try {
+                    $reject();
+                    throw new RuntimeException('An invalid transfer was accepted');
+                } catch (\CostaMateus\Mautic\Exceptions\FileTransferException) {
+                    check(file_get_contents($destination) === str_repeat('x', 17), 'Failed transfer replaced a previous file');
+                }
+            }
+            $json = $http->allowJson()->withQueryParameters([ 'value' => '{"fixture":true}' ])
+                ->download('json-value', $destination, overwrite: true);
+            check($json->bytes() === 16 && file_get_contents($destination) === '{"fixture":true}', 'JSON file changed during transfer');
+            $small = \GuzzleHttp\Psr7\Utils::streamFor('untouched');
+            $unknown = \GuzzleHttp\Psr7\FnStream::decorate($small, [
+                'getSize' => static fn () => null,
+                'isSeekable' => static fn () => false,
+            ]);
+            try {
+                $http->attach('first', $unknown)->attach('second', str_repeat('z', 1024))
+                    ->maxUploadBytes(512)->post('multipart');
+                throw new RuntimeException('An oversized known part reached the server');
+            } catch (\CostaMateus\Mautic\Exceptions\UploadSizeExceededException) {
+                check($small->tell() === 0, 'Early multipart validation consumed the unknown source');
+            }
+            if (extension_loaded('zip')) {
+                $source = $destination.'.zip';
+                $archive = new \ZipArchive();
+                check($archive->open($source, \ZipArchive::CREATE | \ZipArchive::EXCL) === true, 'Cannot create ZIP fixture');
+                try {
+                    $archive->addFromString('fixture.txt', 'synthetic fixture');
+                    $archive->close();
+                    $bytes = file_get_contents($source);
+                    $zip = $http->validateZip()->withQueryParameters([ 'bytes' => base64_encode($bytes) ]);
+                    check($zip->download('archive', $destination, overwrite: true)->bytes() === strlen($bytes)
+                        && file_get_contents($destination) === $bytes, 'ZIP validation changed the published bytes');
+                    try {
+                        $zip->withQueryParameters([ 'bytes' => base64_encode(substr($bytes, 0, -12)) ])
+                            ->download('archive', $destination, overwrite: true);
+                        throw new RuntimeException('A truncated archive was published');
+                    } catch (\CostaMateus\Mautic\Exceptions\InvalidArchiveException) {
+                        check(file_get_contents($destination) === $bytes, 'Invalid ZIP replaced the original');
+                    }
+                } finally {
+                    if (is_file($source)) {
+                        unlink($source);
+                    }
+                }
+            }
+        } finally {
+            fclose($resource);
+            if (is_file($destination)) {
+                unlink($destination);
+            }
         }
     };
 
