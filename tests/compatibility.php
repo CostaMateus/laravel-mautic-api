@@ -579,11 +579,15 @@ try {
 
     $tests[ 'replacement transport receives Authorization Code renewal under the existing token scope' ] = static function () use ($app) {
         $history = [];
+        $originalObservation = config('mautic.observability');
+        config([ 'mautic.observability' => [ 'enabled' => true, 'connections' => [ 'transport_fixture' => 'oauth-fixture' ] ] ]);
+        $dispatcher = new \CostaMateus\Mautic\Observability\ObserverDispatcher($app, $app[ 'config' ]);
+        $runtime = new \CostaMateus\Mautic\Observability\ObservationRuntime(new \CostaMateus\Mautic\Observability\ConnectionCatalog($app[ 'config' ]), $dispatcher, $app[ 'config' ]);
         $stack = \GuzzleHttp\HandlerStack::create(new \GuzzleHttp\Handler\MockHandler([
             new \GuzzleHttp\Psr7\Response(200, [], '{"access_token":"replacement","refresh_token":"rotated","token_type":"Bearer","expires_in":3600}'),
         ]));
         $stack->push(\GuzzleHttp\Middleware::history($history));
-        $factory = new MauticFactory(new \CostaMateus\Mautic\Http\Transport\GuzzleTransport(new \GuzzleHttp\Client([ 'handler' => $stack ])));
+        $factory = new MauticFactory(new \CostaMateus\Mautic\Http\Transport\GuzzleTransport(new \GuzzleHttp\Client([ 'handler' => $stack ])), $runtime);
         $connection = config('mautic.connections.main');
         config([ 'mautic.connections.transport_fixture' => $connection ]);
         $token = MauticConsumer::create([
@@ -592,11 +596,37 @@ try {
         try {
             check($factory->associateLegacyToken($token->id, 'transport_fixture'), 'Could not scope the fixture token');
             $config = $app->make('mautic')->getConnectionConfig('transport_fixture');
+            $lockName = 'mautic:token:'.$token->fresh()->connection_identity;
+            $observer = new class($lockName) implements \CostaMateus\Mautic\Observability\Contracts\ObservationObserverInterface {
+                public array $events = [];
+                public bool $outsideLock = true;
+                public function __construct(private string $lockName) {}
+                public function observe(\CostaMateus\Mautic\Observability\Events\OperationCompleted|\CostaMateus\Mautic\Observability\Events\TransportAttemptCompleted|\CostaMateus\Mautic\Observability\Events\AuthenticationCompleted $event): void
+                {
+                    $lock = \Illuminate\Support\Facades\Cache::store(config('mautic.token_lock_store', 'file'))->lock($this->lockName, 60);
+                    if (!$lock->get()) {
+                        $this->outsideLock = false;
+                    } else {
+                        $lock->release();
+                    }
+                    $this->events[] = $event;
+                }
+            };
+            $app->instance('test.oauth.observer', $observer);
+            $dispatcher->register('test.oauth.observer');
             $renewed = $factory->renew($config);
             check($renewed instanceof MauticConsumer && $renewed->connection === 'transport_fixture'
                 && $renewed->refresh_token === 'rotated', 'Renewal lost its connection scope');
             $factory->renew($config);
             check(count($history) === 1, 'Renewal dispatched again for a valid token');
+            check(count($observer->events) === 2 && $observer->outsideLock
+                && $observer->events[ 0 ]->authenticationAction === \CostaMateus\Mautic\Observability\Enums\AuthenticationAction::TokenRefreshed
+                && $observer->events[ 0 ]->httpStatus === 200
+                && $observer->events[ 1 ]->authenticationAction === \CostaMateus\Mautic\Observability\Enums\AuthenticationAction::TokenReused
+                && $observer->events[ 1 ]->httpStatus === null
+                && $observer->events[ 0 ]->operationId === null,
+                'OAuth refresh or lock reuse observation was incorrect');
+            check(!str_contains(json_encode($observer->events, JSON_THROW_ON_ERROR), 'refresh-fixture'), 'Refresh token escaped observation');
             $request = $history[ 0 ][ 'request' ];
             parse_str((string) $request->getBody(), $form);
             check($request->getMethod() === 'POST' && str_ends_with($request->getUri()->getPath(), '/oauth/v2/token')
@@ -605,7 +635,7 @@ try {
         } finally {
             MauticConsumer::where('connection', 'transport_fixture')->delete();
             $token->delete();
-            config([ 'mautic.connections.transport_fixture' => null ]);
+            config([ 'mautic.connections.transport_fixture' => null, 'mautic.observability' => $originalObservation ]);
         }
     };
 
