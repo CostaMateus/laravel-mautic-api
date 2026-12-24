@@ -12,6 +12,7 @@ PHP 8.2–8.5 are covered by the compatibility matrix, subject to Laravel's own 
 PHP 8.6 checks are experimental until Laravel officially lists support for it.
 See [CHANGELOG.md](CHANGELOG.md) for the compatibility investigation, upgrade notes and validation limits.
 See the [technical roadmap](docs/roadmap/technical-roadmap.md) for planned package changes and acceptance criteria.
+See [request fakes](docs/request-fakes.md) for the unreleased Laravel testing API.
 
 ## Upgrading from 4.x to 5.x
 

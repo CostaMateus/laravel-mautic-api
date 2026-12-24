@@ -1,5 +1,8 @@
 # Advanced HTTP client
 
+For application tests, see [request fakes](request-fakes.md) for deterministic
+retries, multipart validation and fixture-backed downloads.
+
 Use `Mautic::http()` for generic HTTP responses and per-request options.
 `Mautic::request()` and `requestOn()` retain their legacy contracts. The Contacts
 and Emails resources retain their typed, resource-specific responses and errors.

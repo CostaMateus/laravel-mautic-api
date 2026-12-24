@@ -1421,6 +1421,265 @@ try {
         }
     };
 
+    $tests[ 'request fakes intercept preexisting builders without authentication' ] = static function () use ($app) {
+        $config = new Repository([ 'mautic' => [
+            'default' => 'synthetic',
+            'connections' => [
+                'synthetic' => [ 'version' => 'OAuth2' ],
+                'second' => [ 'version' => 'BasicAuth' ],
+            ],
+        ] ]);
+        $factory = new class extends MauticFactory {
+            public function boundedTransport(): \CostaMateus\Mautic\Contracts\BoundedHttpTransportInterface
+            {
+                throw new RuntimeException('Fake attempted to resolve the real transport');
+            }
+            public function latestToken(array $config): ?\CostaMateus\Mautic\Models\MauticConsumer
+            {
+                throw new RuntimeException('Fake attempted to look up a real token');
+            }
+        };
+        $manager = new \CostaMateus\Mautic\Mautic($config, $factory);
+        $http = $manager->httpFor('synthetic');
+        $fake = $manager->fake([
+            'GET contacts/123' => $manager->sequence([ $manager->response('', 503), $manager->jsonResponse([ 'id' => 123 ]) ]),
+        ]);
+        check($http->retry(2)->get('contacts/123')->json()->id === 123, 'Fake retry did not return the configured JSON');
+        $fake->assertSentCount(2);
+        $fake->assertSequencesAreEmpty();
+        $records = $fake->recorded();
+        check($records[ 0 ]->operationId() === $records[ 1 ]->operationId() && $records[ 1 ]->attempt() === 2, 'Retries were not correlated');
+        $fake->when('GET', 'contacts/*', $manager->jsonResponse([ 'contact' => [ 'id' => 321 ] ]));
+        $fake->forConnection('synthetic')->when('GET', 'contacts/321', $manager->jsonResponse([ 'contact' => [ 'id' => 321 ] ]));
+        check($manager->contacts()->get(321)->data('id') === 321, 'Typed normalization changed');
+        check($manager->request('GET', 'contacts/321')[ 'contact' ][ 'id' ] === 321, 'Legacy normalization changed');
+        try {
+            $http->get('unmatched');
+            throw new RuntimeException('Unmatched operation did not fail');
+        } catch (\CostaMateus\Mautic\Exceptions\UnmatchedFakeRequestException) {}
+        $fake->assertSentCount(5);
+        $fake->when('GET', 'private', function (\CostaMateus\Mautic\Testing\RecordedRequest $request) use ($manager) {
+            check($request->query() === [ 'page' => '1' ], 'Sensitive query data was retained');
+            try {
+                $manager->restore();
+                throw new RuntimeException('The fake was restored during dispatch');
+            } catch (LogicException) {}
+            return $manager->failedTimeout();
+        });
+        try {
+            $http->get('private', [ 'page' => 1, 'access_token' => 'private' ]);
+            throw new RuntimeException('Simulated timeout was ignored');
+        } catch (\CostaMateus\Mautic\Exceptions\TimeoutException) {}
+        try {
+            $manager->requireRealAuthorization();
+            throw new RuntimeException('Simulated OAuth administration was allowed');
+        } catch (\CostaMateus\Mautic\Exceptions\MauticException) {}
+        $fake->when('GET', 'unauthorized', $manager->sequence([ $manager->response('', 401), $manager->response('next') ]));
+        try {
+            $http->retry(2)->get('unauthorized');
+            throw new RuntimeException('Simulated HTTP 401 replayed or returned success');
+        } catch (\CostaMateus\Mautic\Exceptions\AuthenticationException) {}
+        check($http->get('unauthorized')->body() === 'next', 'Simulated HTTP 401 consumed the next response');
+        $fake->when('GET', 'bad-response', static fn () => null);
+        try {
+            $http->get('bad-response');
+            throw new RuntimeException('An invalid fake callback was accepted');
+        } catch (LogicException) {}
+        try {
+            $http->get('contacts/123');
+            throw new RuntimeException('A consumed fake sequence fell back to a wildcard');
+        } catch (\CostaMateus\Mautic\Exceptions\ExhaustedFakeSequenceException) {}
+        $fake->assertSentCount(10);
+        $fake->forConnection('second')->when('*', 'contacts/*', $manager->jsonResponse([ 'id' => 654 ]));
+        check($manager->requestOn('second', 'GET', 'contacts/123')[ 'id' ] === 654, 'Connection-specific wildcard precedence changed');
+        $fake->forConnection('second')->assertSentCount(1);
+        $fake->when('GET', 'overlap/*', $manager->response())->when('GET', 'overlap/a*', $manager->response());
+        try {
+            $http->get('overlap/abc');
+            throw new RuntimeException('Ambiguous rules were silently ordered');
+        } catch (LogicException) {}
+        $other = new \CostaMateus\Mautic\Mautic($config, $factory);
+        $other->fake()->assertNothingSent();
+        $manager->fake()->assertNothingSent();
+        $manager->restore();
+        $routeManager = $app->make('mautic');
+        $routeManager->fake();
+        try {
+            $controller = new \CostaMateus\Mautic\Http\Controllers\MauticController();
+            foreach ([ '', '?state=fixture&code=fixture' ] as $query) {
+                check($controller->initiateApplication(Request::create('/mautic/application/register'.$query))->getStatusCode() === 400,
+                    'The fake allowed OAuth administration through the registration controller');
+            }
+            $routeManager->assertNothingSent();
+        } finally {
+            $routeManager->restore();
+        }
+    };
+
+    $tests[ 'request fakes stream uploads and safely publish fixture downloads' ] = static function () {
+        $config = new Repository([ 'mautic' => [
+            'default' => 'fixtures',
+            'connections' => [ 'fixtures' => [ 'version' => 'BasicAuth' ] ],
+        ] ]);
+        $manager = new Mautic($config, new MauticFactory());
+        $fixture = tempnam(sys_get_temp_dir(), 'mautic-fake-');
+        $destination = $fixture.'.download';
+        $borrowed = fopen('php://temp', 'w+b');
+        fwrite($borrowed, 'skipfixture');
+        fseek($borrowed, 4);
+        try {
+            file_put_contents($fixture, "fixture\x00");
+            $manager->fake([
+                'POST upload' => function (\CostaMateus\Mautic\Testing\RecordedRequest $request) use ($manager) {
+                    check($request->format() === 'multipart' && $request->data() === [ 'name' => 'fixture' ], 'Multipart recording exposed sensitive data');
+                    check($request->attachments()[ 0 ][ 'filename' ] === 'fixture.txt', 'Attachment metadata missing');
+                    return $manager->jsonResponse([ 'ok' => true ]);
+                },
+                'GET download' => $manager->fileResponse($fixture),
+            ]);
+            check($manager->http()->attach('file', $borrowed, 'fixture.txt')
+                ->post('upload', [ 'name' => 'fixture', 'token' => 'private' ])->json()->ok, 'Fake upload failed');
+            check(is_resource($borrowed) && feof($borrowed), 'The fake did not consume and preserve the borrowed stream');
+            check($manager->http()->download('download', $destination, 8)->bytes() === 8
+                && file_get_contents($destination) === "fixture\x00", 'Fake download binary content changed');
+            try {
+                $manager->http()->download('download', $destination, 7, true);
+                throw new RuntimeException('Fake download exceeded its byte limit');
+            } catch (\CostaMateus\Mautic\Exceptions\ResponseSizeExceededException) {
+                check(file_get_contents($destination) === "fixture\x00", 'Failed fake download replaced the destination');
+            }
+            $manager->assertSentCount(3);
+            if (extension_loaded('zip')) {
+                $archive = new ZipArchive();
+                check($archive->open($fixture, ZipArchive::CREATE | ZipArchive::OVERWRITE) === true, 'Cannot open fake ZIP fixture');
+                $archive->addFromString('entry.txt', 'synthetic');
+                $archive->close();
+                check($manager->http()->validateZip()->download('download', $destination, overwrite: true)->bytes() === filesize($fixture),
+                    'Fake ZIP did not pass real archive validation');
+            } else {
+                try {
+                    $manager->http()->validateZip()->download('download', $destination, overwrite: true);
+                    throw new RuntimeException('Fake ZIP validation ignored the required extension');
+                } catch (\CostaMateus\Mautic\Exceptions\FileTransferException) {
+                    $manager->assertSentCount(3);
+                }
+            }
+        } finally {
+            fclose($borrowed);
+            foreach ([ $fixture, $destination ] as $path) {
+                if (is_file($path)) {
+                    unlink($path);
+                }
+            }
+        }
+    };
+
+    $tests[ 'simulated file transfers reject HTTP 401 without replay or authentication side effects' ] = static function () {
+        $config = new Repository([ 'mautic' => [
+            'default' => 'oauth',
+            'http' => [ 'retry' => [ 'enabled' => true ] ],
+            'connections' => [
+                'oauth' => [ 'version' => 'OAuth2' ],
+                'service' => [ 'version' => 'OAuth2', 'grant_type' => 'client_credentials' ],
+            ],
+        ] ]);
+        $factory = new class extends MauticFactory {
+            public function boundedTransport(): \CostaMateus\Mautic\Contracts\BoundedHttpTransportInterface
+            {
+                throw new RuntimeException('A simulated transfer requested a physical transport');
+            }
+            public function latestToken(array $config): ?\CostaMateus\Mautic\Models\MauticConsumer
+            {
+                throw new RuntimeException('A simulated transfer queried OAuth storage');
+            }
+            public function renew(array $config): \CostaMateus\Mautic\Models\MauticConsumer|array|null
+            {
+                throw new RuntimeException('A simulated transfer attempted OAuth renewal');
+            }
+            public function withClientCredentials(array $config, callable $operation)
+            {
+                throw new RuntimeException('A simulated transfer attempted token acquisition or invalidation');
+            }
+            public function forgetClientCredentials(string $name): void
+            {
+                throw new RuntimeException('A simulated transfer attempted token invalidation');
+            }
+        };
+        $manager = new Mautic($config, $factory);
+        $directory = sys_get_temp_dir().'/mautic-401-'.bin2hex(random_bytes(12));
+        check(mkdir($directory, 0700), 'Cannot create the transfer fixture directory');
+        $source = $directory.'/source.txt';
+        $destination = $directory.'/destination.txt';
+        $secret = 'synthetic-private-value';
+        $borrowed = fopen('php://temp', 'w+b');
+        fwrite($borrowed, 'skip'.$secret);
+        fseek($borrowed, 4);
+        $reject = static function (callable $operation) use ($secret): void {
+            try {
+                $operation();
+                throw new RuntimeException('A simulated 401 was accepted or replayed');
+            } catch (\CostaMateus\Mautic\Exceptions\AuthenticationException $failure) {
+                check($failure->getStatusCode() === 401 && !str_contains($failure->getMessage(), $secret),
+                    'A simulated 401 changed classification or exposed its error body');
+            }
+        };
+        try {
+            file_put_contents($source, $secret);
+            $next = $manager->response('next fixture');
+            $fake = $manager->fake([
+                'POST upload' => $manager->sequence([ $manager->response($secret, 401), $next ]),
+            ]);
+            $upload = $manager->http()->attach('borrowed', $borrowed, 'borrowed.txt')->attachFile('owned', $source);
+            $reject(static fn () => $upload->post('upload', [ 'access_token' => $secret ]));
+            $fake->assertSentCount(1);
+            $record = $fake->recorded()[ 0 ];
+            check($record->attempt() === 1 && $record->data() === [] && count($record->attachments()) === 2
+                && !str_contains(print_r($record, true), $secret), 'Upload recording exposed credentials or reported a replay');
+            check(is_resource($borrowed) && ftell($borrowed) === 4 + strlen($secret) && feof($borrowed),
+                'A rejected upload closed or rewound the borrowed stream');
+            if (is_dir('/proc/self/fd')) {
+                foreach (glob('/proc/self/fd/*') as $descriptor) {
+                    check(!is_link($descriptor) || @readlink($descriptor) !== $source, 'The package-owned upload file remained open');
+                }
+            }
+            check(unlink($source), 'The package-owned upload file could not be removed');
+            check($manager->http()->asMultipart()->post('upload')->body() === 'next fixture', 'The upload consumed another sequence entry');
+            $fake->assertSequencesAreEmpty();
+
+            foreach ([ false, true ] as $overwrite) {
+                if ($overwrite) {
+                    file_put_contents($destination, 'original fixture');
+                }
+                $fake = $manager->fake([
+                    'GET download' => $manager->sequence([
+                        static function () use ($manager, $directory, $secret) {
+                            check(count(glob($directory.'/.mautic-*.part')) === 1, 'The download temporary was not opened');
+                            return $manager->response($secret, 401);
+                        },
+                        $next,
+                    ]),
+                ]);
+                $http = $manager->on('service')->http();
+                $reject(static fn () => $http->download('download', $destination, overwrite: $overwrite));
+                $fake->assertSentCount(1);
+                $fake->assertSent(static fn ($record) => $record->isDownload() && $record->attempt() === 1);
+                check(glob($directory.'/.mautic-*.part') === [], 'The failed download left a temporary file');
+                check($overwrite ? file_get_contents($destination) === 'original fixture' : !file_exists($destination),
+                    'A rejected download published its error body or changed the original destination');
+                check($http->get('download')->body() === 'next fixture', 'The download consumed another sequence entry');
+                $fake->assertSequencesAreEmpty();
+            }
+        } finally {
+            fclose($borrowed);
+            foreach ([ $source, $destination ] as $path) {
+                if (is_file($path)) {
+                    unlink($path);
+                }
+            }
+            rmdir($directory);
+        }
+    };
+
     $results = [];
     $failures = 0;
     foreach ($tests as $name => $test) {

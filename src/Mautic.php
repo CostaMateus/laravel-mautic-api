@@ -15,9 +15,95 @@ use Illuminate\Contracts\Config\Repository;
 use CostaMateus\Mautic\Models\MauticConsumer;
 use CostaMateus\Mautic\Factories\MauticFactory;
 use CostaMateus\Mautic\Exceptions\MauticException;
+use CostaMateus\Mautic\Testing\{FakeResponse, FakeTransport, MauticFake, RecordedRequest, ResponseSequence};
+use GuzzleHttp\Psr7\Request;
 
 class Mautic extends AbstractManager
 {
+    private ?MauticFake $requestFake = null;
+
+    public function fake(#[\SensitiveParameter] array $rules = []): MauticFake
+    {
+        $this->requestFake?->assertIdle();
+        $fake = new MauticFake();
+        foreach ($rules as $key => $response) {
+            if (!is_string($key) || !preg_match('/^(\S+) (\S+)$/D', $key, $parts)) {
+                throw new InvalidArgumentException('Invalid Mautic fake rule key.');
+            }
+            $fake->when($parts[ 1 ], $parts[ 2 ], $response);
+        }
+        return $this->requestFake = $fake;
+    }
+
+    public function restore(): void
+    {
+        $this->requestFake?->assertIdle();
+        $this->requestFake = null;
+    }
+
+    public function response(#[\SensitiveParameter] string $body = '', int $status = 200, array $headers = []): FakeResponse
+    {
+        return new FakeResponse($body, $status, $headers);
+    }
+
+    public function jsonResponse(#[\SensitiveParameter] mixed $body, int $status = 200, array $headers = []): FakeResponse
+    {
+        if (!array_key_exists('content-type', array_change_key_case($headers))) {
+            $headers[ 'Content-Type' ] = 'application/json';
+        }
+        return $this->response(json_encode($body, JSON_THROW_ON_ERROR), $status, $headers);
+    }
+
+    public function fileResponse(#[\SensitiveParameter] string $path, int $status = 200, array $headers = []): FakeResponse
+    {
+        if (str_contains($path, '://') || str_starts_with(str_replace('\\', '/', $path), '//')) {
+            throw new InvalidArgumentException('Mautic response fixtures must be local files.');
+        }
+        return new FakeResponse($path, $status, $headers, file: true);
+    }
+
+    public function failedConnection(): FakeResponse { return new FakeResponse('', errno: 7); }
+    public function failedTimeout(): FakeResponse { return new FakeResponse('', errno: 28); }
+    public function sequence(#[\SensitiveParameter] array $responses = []): ResponseSequence { return new ResponseSequence(array_values($responses)); }
+
+    private function activeFake(): MauticFake
+    {
+        return $this->requestFake ?? throw new \LogicException('The Mautic request fake is not active.');
+    }
+
+    public function recorded(?callable $predicate = null): array { return $this->activeFake()->recorded($predicate); }
+    public function assertSent(callable $predicate): void { $this->activeFake()->assertSent($predicate); }
+    public function assertNotSent(callable $predicate): void { $this->activeFake()->assertNotSent($predicate); }
+    public function assertSentCount(int $count): void { $this->activeFake()->assertSentCount($count); }
+    public function assertNothingSent(): void { $this->activeFake()->assertNothingSent(); }
+    public function assertSequencesAreEmpty(): void { $this->activeFake()->assertSequencesAreEmpty(); }
+
+    /** @internal */
+    public function requireRealAuthorization(): void
+    {
+        if ($this->requestFake !== null) {
+            throw new MauticException('Mautic OAuth administration is unavailable while a request fake is active.');
+        }
+    }
+
+    private function simulatedResponse(MauticFake $fake, string $connection, #[\SensitiveParameter] Request $request,
+        #[\SensitiveParameter] string $path, #[\SensitiveParameter] mixed $data, string $format,
+        string $operation, int $attempt, array $attachments = [], bool $download = false): ResponseInterface
+    {
+        [ $endpoint, $query ] = array_pad(explode('?', $path, 2), 2, '');
+        parse_str($query, $queryData);
+        $headers = [];
+        foreach ([ 'accept', 'content-type', 'if-match', 'if-none-match' ] as $name) {
+            if ($request->hasHeader($name)) {
+                $headers[ $name ] = $request->getHeaderLine($name);
+            }
+        }
+        $record = new RecordedRequest($connection, $request->getMethod(), ltrim($endpoint, '/'),
+            RecordedRequest::sanitize($queryData), RecordedRequest::sanitize($data), $headers, $format, $operation, $attempt,
+            $attachments, $download);
+        return $fake->match($record)->create($request);
+    }
+
     /**
      * The factory instance.
      *
@@ -47,6 +133,7 @@ class Mautic extends AbstractManager
      */
     public function getFactory()
     {
+        $this->requireRealAuthorization();
         return $this->factory;
     }
 
@@ -72,6 +159,38 @@ class Mautic extends AbstractManager
     private function dispatchRequest(string $connection, #[\SensitiveParameter] array $config, ?string $method, ?string $endpoints,
         #[\SensitiveParameter] ?array $body, #[\SensitiveParameter] ?callable $operation = null)
     {
+        if ($this->requestFake !== null && $operation === null) {
+            $fake = $this->requestFake;
+            $typed = ($config[ '_mautic_response' ] ?? null) === ResponseInterface::class;
+            $clientCredentials = ($config[ 'version' ] ?? null) === 'OAuth2'
+                && MauticFactory::oauthGrant($config) === 'client_credentials';
+            try {
+                $response = $fake->run(fn () => $this->simulatedResponse($fake, $connection,
+                    new Request(strtoupper($method ?? 'GET'), 'https://mautic.invalid',
+                        $body === null ? [] : [ 'Content-Type' => 'application/x-www-form-urlencoded' ]),
+                    $endpoints ?? '', $body, $body === null ? 'none' : 'form', bin2hex(random_bytes(12)), 1));
+            } catch (GuzzleException $failure) {
+                if (!$typed && $clientCredentials) {
+                    throw new MauticException('Mautic Client Credentials API request failed.');
+                }
+                throw $failure;
+            }
+            if ($typed) {
+                return $response;
+            }
+            $status = $response->getStatusCode();
+            if (!$clientCredentials && $status >= 500) {
+                throw new \GuzzleHttp\Exception\ServerException('Simulated Mautic server error.', new Request($method ?? 'GET', 'https://mautic.invalid'), $response);
+            }
+            try {
+                if (($clientCredentials && $status >= 300) || ($status >= 400 && $status < 500)) {
+                    return $status;
+                }
+                return json_decode((string) $response->getBody(), true);
+            } finally {
+                $response->getBody()->close();
+            }
+        }
         if ($config[ 'version' ] === 'OAuth2' && MauticFactory::oauthGrant($config) === 'client_credentials') {
             if ($operation !== null) {
                 return $this->factory->withClientCredentials($config, $operation);
@@ -123,14 +242,17 @@ class Mautic extends AbstractManager
     ): \CostaMateus\Mautic\Http\MauticHttpResponse|\CostaMateus\Mautic\Http\MauticDownloadResponse
     {
         $upload = $body instanceof \CostaMateus\Mautic\Http\MultipartUpload ? $body : null;
-        try {
-            $result = $this->executeAdvanced($connection, $method, $endpoint, $path, $headers, $body, $options, $download);
-            $upload?->assertComplete($result->status(), $connection, $endpoint, $method);
-            return $result;
-        } finally {
-            $upload?->close();
-            $download?->close();
-        }
+        $operation = function () use ($connection, $method, $endpoint, $path, $headers, $body, $options, $download, $upload) {
+            try {
+                $result = $this->executeAdvanced($connection, $method, $endpoint, $path, $headers, $body, $options, $download);
+                $upload?->assertComplete($result->status(), $connection, $endpoint, $method);
+                return $result;
+            } finally {
+                $upload?->close();
+                $download?->close();
+            }
+        };
+        return $this->requestFake === null ? $operation() : $this->requestFake->run($operation);
     }
 
     private function executeAdvanced(string $connection, string $method, #[\SensitiveParameter] string $endpoint,
@@ -141,13 +263,16 @@ class Mautic extends AbstractManager
     {
         try {
             $config = $this->getConnectionConfig($connection);
-            $transport = $this->factory->boundedTransport();
+            $fake = $this->requestFake;
+            $transport = $fake === null ? $this->factory->boundedTransport() : null;
             $executor = $this->advanced ??= new \CostaMateus\Mautic\Http\AdvancedHttp();
             $settings = $executor->settings($this->config->get('mautic.http', []), $config[ 'http' ] ?? [], $options, $method);
-            [ $url, $proxy ] = $executor->destination($config);
+            [ $url, $proxy ] = $fake === null ? $executor->destination($config) : [ 'https://mautic.invalid', true ];
             $upload = $body instanceof \CostaMateus\Mautic\Http\MultipartUpload;
+            $attachments = $upload && $fake !== null ? $body->recordedAttachments() : [];
+            $data = $fake === null ? null : ($upload ? $body->recordedFields() : $body);
             if ($upload || $download !== null) {
-                if (!$transport instanceof \CostaMateus\Mautic\Contracts\FileTransferTransportInterface
+                if (($fake === null && !$transport instanceof \CostaMateus\Mautic\Contracts\FileTransferTransportInterface)
                     || ($options[ 'retry' ][ 'enabled' ] ?? false)) {
                     throw new InvalidArgumentException();
                 }
@@ -176,6 +301,32 @@ class Mautic extends AbstractManager
             $request = new \GuzzleHttp\Psr7\Request($method, $url.'/api/'.$path, $headers, $body);
         } catch (InvalidArgumentException) {
             throw Errors\ConfigurationException::forOperation('Invalid advanced HTTP configuration or unsupported transport.', $connection, $endpoint, $method);
+        }
+        if ($fake !== null) {
+            $elapsed = 0;
+            $wallTime = time();
+            $operation = bin2hex(random_bytes(12));
+            $attempt = 0;
+            $format = $upload ? 'multipart' : ($download !== null ? 'download'
+                : (str_contains($request->getHeaderLine('Content-Type'), 'json') ? 'json' : ($data === null ? 'none' : 'form')));
+            if ($format === 'json' && is_string($data)) {
+                $data = json_decode($data, true);
+            } elseif ($format === 'form' && is_string($data)) {
+                parse_str($data, $data);
+            }
+            $transport = new FakeTransport(function (Request $request) use ($fake, $connection, $path, $data, $format, $operation, &$attempt, $attachments, $download) {
+                return $this->simulatedResponse($fake, $connection, $request, $path, $data, $format, $operation, ++$attempt, $attachments, $download !== null);
+            }, $upload);
+            $executor = new \CostaMateus\Mautic\Http\AdvancedHttp(
+                static function () use (&$elapsed) { return $elapsed; },
+                static function (int $delay) use (&$elapsed) { $elapsed += $delay; },
+                static fn (int $minimum, int $maximum) => $maximum,
+                static fn () => $wallTime,
+            );
+            $response = $executor->send($transport, $request, $settings, $proxy, $connection, $endpoint);
+            return $download === null
+                ? $executor->response($response, $connection, $method, $endpoint, $settings[ 'max_response_bytes' ])
+                : $executor->completeDownload($response, $download, $connection, $endpoint);
         }
         $config[ '_mautic_response' ] = ResponseInterface::class;
         try {
@@ -226,7 +377,7 @@ class Mautic extends AbstractManager
             if (!in_array($config[ 'version' ] ?? null, [ 'OAuth2', 'BasicAuth' ], true)) {
                 throw new InvalidArgumentException();
             }
-            if ($config[ 'version' ] === 'BasicAuth'
+            if ($this->requestFake === null && $config[ 'version' ] === 'BasicAuth'
                 && (!is_string($config[ 'username' ] ?? null) || !is_string($config[ 'password' ] ?? null)
                     || !is_string($config[ 'baseUrl' ] ?? null) || !filter_var($config[ 'baseUrl' ], FILTER_VALIDATE_URL)
                     || array_intersect([ 'user', 'pass', 'query', 'fragment' ], array_keys(parse_url($config[ 'baseUrl' ]) ?: []))
@@ -307,6 +458,18 @@ class Mautic extends AbstractManager
         return [ 'name' => $name ] + $config;
     }
 
+    public function connection(?string $name = null): object
+    {
+        $this->requireRealAuthorization();
+        return parent::connection($name);
+    }
+
+    public function reconnect(?string $name = null): object
+    {
+        $this->requireRealAuthorization();
+        return parent::reconnect($name);
+    }
+
     /**
      * Create the connection instance.
      *
@@ -316,6 +479,7 @@ class Mautic extends AbstractManager
      */
     protected function createConnection( array $config ) : object
     {
+        $this->requireRealAuthorization();
         return $this->factory->make( $config );
     }
 

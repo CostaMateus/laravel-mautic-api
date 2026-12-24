@@ -1,5 +1,8 @@
 # Testing and compatibility
 
+Consumer tests can use the unreleased [request fakes](request-fakes.md) API for
+managed Mautic requests without credentials or network access.
+
 Install dependencies with Composer and run the regression suite.
 
 ```sh

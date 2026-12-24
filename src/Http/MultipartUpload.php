@@ -19,6 +19,15 @@ final class MultipartUpload
     public function __construct(#[\SensitiveParameter] private readonly array $attachments,
         #[\SensitiveParameter] private readonly array $fields) {}
 
+    public function recordedAttachments(): array
+    {
+        return array_map(static fn (array $part) => [
+            'name' => $part[ 0 ], 'filename' => $part[ 2 ], 'contentType' => $part[ 3 ],
+        ], $this->attachments);
+    }
+
+    public function recordedFields(): array { return $this->fields; }
+
     public function requestBody(int $limit): array
     {
         $parts = [];
