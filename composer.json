@@ -31,11 +31,13 @@
     },
     "scripts": {
         "test": "@php tests/compatibility.php",
+        "analyse": "@php vendor/bin/phpstan analyse --no-progress",
         "format": "@php vendor/bin/bracketsmith",
         "format:preview": "@php vendor/bin/bracketsmith --dry-run --verbose",
         "format:check": "@php vendor/bin/bracketsmith --check"
     },
     "require-dev": {
-        "costamateus/bracketsmith": "^0.4.0"
+        "costamateus/bracketsmith": "^0.4.0",
+        "phpstan/phpstan": "^2.1.41"
     }
 }

@@ -18,7 +18,7 @@ class MauticException extends Exception
         string $message, string $connection, string $resource, string $operation,
         ?int $status = null, array $errors = [], ?int $retryAfter = null,
     ): static {
-        $exception = new static($message, $status ?? 0);
+        $exception = new static($message, $status ?? 0); // @phpstan-ignore new.static (Keep the extensible exception constructor; subclasses used by this factory accept the standard exception arguments.)
         $exception->connectionName = $connection;
         $exception->resource = $resource;
         $exception->operation = $operation;

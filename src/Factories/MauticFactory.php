@@ -425,7 +425,7 @@ class MauticFactory
         // ponytail: the default file lock covers one host; use a shared atomic cache store for multiple hosts.
         try {
             return Cache::store(config('mautic.token_lock_store', 'file'))
-                ->lock('mautic:token:'.$this->tokenScope($config)[ 'connection_identity' ], 60)
+                ->lock('mautic:token:'.$this->tokenScope($config)[ 'connection_identity' ], 60) // @phpstan-ignore method.notFound (Laravel cache repositories forward lock calls to their configured atomic store.)
                 ->block(15, $operation);
         } catch (LockTimeoutException) {
             throw new MauticException('Mautic token storage is busy. Try again shortly.');

@@ -5,6 +5,9 @@ namespace CostaMateus\Mautic\Facades;
 use Illuminate\Support\Facades\Facade;
 
 /**
+ * @method static void requireRealAuthorization()
+ * @method static \CostaMateus\Mautic\Factories\MauticFactory getFactory()
+ * @method static array getConnectionConfig(?string $name = null)
  * @method static \CostaMateus\Mautic\MauticConnection on(string $connection)
  * @method static \CostaMateus\Mautic\Resources\Contacts contacts()
  * @method static \CostaMateus\Mautic\Resources\Emails emails()
