@@ -2682,6 +2682,7 @@ try {
     };
 
     require __DIR__.'/notifications.php';
+    require __DIR__.'/events-operations.php';
 
     $results = [];
     $failures = 0;
