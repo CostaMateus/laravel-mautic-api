@@ -14,6 +14,7 @@ See [CHANGELOG.md](CHANGELOG.md) for the compatibility investigation, upgrade no
 See the [technical roadmap](docs/roadmap/technical-roadmap.md) for planned package changes and acceptance criteria.
 See [request fakes](docs/request-fakes.md) for the unreleased Laravel testing API.
 See [Eloquent contact synchronization](docs/eloquent-sync.md) for the opt-in integration under local validation.
+See [Laravel Notifications](docs/notifications.md) for the opt-in Mautic notification channel.
 
 ## Upgrading from 4.x to 5.x
 

@@ -2681,6 +2681,8 @@ try {
         }
     };
 
+    require __DIR__.'/notifications.php';
+
     $results = [];
     $failures = 0;
     foreach ($tests as $name => $test) {
