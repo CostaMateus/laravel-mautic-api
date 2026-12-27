@@ -10,92 +10,137 @@ use InvalidArgumentException;
 use GuzzleHttp\Exception\GuzzleException;
 use GuzzleHttp\Psr7\Request;
 use CostaMateus\Mautic\Exceptions\MauticException;
+use CostaMateus\Mautic\Observability\ObservationRuntime;
+use CostaMateus\Mautic\Observability\Enums\{AuthenticationAction, ErrorCategory, Outcome};
 
 /** @internal */
 class ClientCredentialsTokens
 {
     private array $tokens = [];
+    private array $invalidated = [];
     private ?HttpTransportInterface $transport;
 
     public function __construct(
         private readonly ?ClientInterface $http = null,
         private readonly ?\Closure $clock = null,
         ?HttpTransportInterface $transport = null,
+        private readonly ?ObservationRuntime $observability = null,
     ) {
         $this->transport = $transport;
     }
 
     public function get(#[\SensitiveParameter] array $config): string
     {
-        foreach ([ 'name', 'baseUrl', 'clientKey', 'clientSecret' ] as $field) {
-            if (!is_string($config[ $field ] ?? null) || trim($config[ $field ]) === '') {
-                throw new InvalidArgumentException('Mautic Client Credentials requires a connection name, base URL, client ID, and secret.');
-            }
-        }
-        [ $baseUrl, $options ] = self::transport($config);
-        $name = $config[ 'name' ];
-        $identity = hash('sha256', serialize([ $baseUrl, $config[ 'clientKey' ], $config[ 'clientSecret' ], 'client_credentials' ]));
-        $started = $this->now();
-        $entry = $this->tokens[ $name ] ?? null;
-        if ($entry && $entry[ 'identity' ] === $identity && $started < $entry[ 'expires' ]) {
-            return $entry[ 'token' ];
-        }
-        unset($this->tokens[ $name ]);
-
+        $observedAt = hrtime(true);
+        $status = null;
+        $name = null;
+        $action = null;
+        $category = null;
+        $outcome = Outcome::Failure;
         try {
-            $body = [
-                'grant_type' => 'client_credentials',
-                'client_id' => $config[ 'clientKey' ],
-                'client_secret' => $config[ 'clientSecret' ],
-            ];
-            $url = $baseUrl.'/oauth/v2/token';
-            // Preserve request() for explicitly injected clients with their own implementation.
-            if ($this->http !== null) {
-                $response = $this->http->request('POST', $url, [ 'form_params' => $body, 'http_errors' => false ] + $options);
-            } else {
-                $response = ($this->transport ??= new GuzzleTransport())->send(
-                    new Request('POST', $url, [ 'Content-Type' => 'application/x-www-form-urlencoded' ], http_build_query($body, '', '&')),
-                    new TransportOptions(connectTimeout: $options[ 'connect_timeout' ], timeout: $options[ 'timeout' ],
-                        allowRedirects: $options[ 'allow_redirects' ], httpErrors: false, verifyTls: $options[ 'verify' ],
-                        disableProxy: isset($options[ 'proxy' ])),
-                );
+            foreach ([ 'name', 'baseUrl', 'clientKey', 'clientSecret' ] as $field) {
+                if (!is_string($config[ $field ] ?? null) || trim($config[ $field ]) === '') {
+                    throw new InvalidArgumentException('Mautic Client Credentials requires a connection name, base URL, client ID, and secret.');
+                }
             }
-        } catch (GuzzleException) {
-            throw new MauticException('Mautic Client Credentials token endpoint could not be reached.');
-        }
+            [ $baseUrl, $options ] = self::transport($config);
+            $name = $config[ 'name' ];
+            $identity = hash('sha256', serialize([ $baseUrl, $config[ 'clientKey' ], $config[ 'clientSecret' ], 'client_credentials' ]));
+            $started = $this->now();
+            $entry = $this->tokens[ $name ] ?? null;
+            $action = $entry || isset($this->invalidated[ $name ]) ? AuthenticationAction::TokenReissued : AuthenticationAction::TokenAcquired;
+            if ($entry && $entry[ 'identity' ] === $identity && $started < $entry[ 'expires' ]) {
+                $action = AuthenticationAction::TokenReused;
+                $outcome = Outcome::Success;
+                return $entry[ 'token' ];
+            }
+            if ($entry) {
+                $this->markInvalidated($name);
+            }
+            unset($this->tokens[ $name ]);
 
-        $status = $response->getStatusCode();
-        if ($status < 200 || $status >= 300) {
-            throw new MauticException("Mautic Client Credentials token request failed (HTTP $status).");
-        }
+            try {
+                $body = [
+                    'grant_type' => 'client_credentials',
+                    'client_id' => $config[ 'clientKey' ],
+                    'client_secret' => $config[ 'clientSecret' ],
+                ];
+                $url = $baseUrl.'/oauth/v2/token';
+                // Preserve request() for explicitly injected clients with their own implementation.
+                if ($this->http !== null) {
+                    $response = $this->http->request('POST', $url, [ 'form_params' => $body, 'http_errors' => false ] + $options);
+                } else {
+                    $response = ($this->transport ??= new GuzzleTransport())->send(
+                        new Request('POST', $url, [ 'Content-Type' => 'application/x-www-form-urlencoded' ], http_build_query($body, '', '&')),
+                        new TransportOptions(connectTimeout: $options[ 'connect_timeout' ], timeout: $options[ 'timeout' ],
+                            allowRedirects: $options[ 'allow_redirects' ], httpErrors: false, verifyTls: $options[ 'verify' ],
+                            disableProxy: isset($options[ 'proxy' ])),
+                    );
+                }
+            } catch (GuzzleException $failure) {
+                $status = ObservationRuntime::errorStatus($failure);
+                $category = ObservationRuntime::errorCategory($failure);
+                throw new MauticException('Mautic Client Credentials token endpoint could not be reached.');
+            }
 
-        $data = json_decode((string) $response->getBody(), true);
-        $token = $data[ 'access_token' ] ?? null;
-        $type = $data[ 'token_type' ] ?? null;
-        $lifetime = $data[ 'expires_in' ] ?? null;
-        if (is_string($lifetime) && ctype_digit($lifetime)) {
-            $lifetime = filter_var($lifetime, FILTER_VALIDATE_INT);
-        }
-        if (!is_string($token) || !preg_match('~^[A-Za-z0-9._+/\~-]+=*$~D', $token)
-            || !is_string($type) || strcasecmp($type, 'Bearer') !== 0
-            || !is_int($lifetime) || $lifetime < 1 || isset($data[ 'error' ])) {
-            throw new MauticException('Mautic returned an invalid Client Credentials token response.');
-        }
+            $status = $response->getStatusCode();
+            if ($status < 200 || $status >= 300) {
+                throw new MauticException("Mautic Client Credentials token request failed (HTTP $status).");
+            }
 
-        $expires = $started + $lifetime - min(30.0, $lifetime / 10);
-        if ($this->now() >= $expires) {
-            throw new MauticException('Mautic returned a Client Credentials token with insufficient remaining lifetime.');
-        }
-        $this->tokens[ $name ] = [ 'identity' => $identity, 'expires' => $expires, 'token' => $token ];
+            $data = json_decode((string) $response->getBody(), true);
+            $token = $data[ 'access_token' ] ?? null;
+            $type = $data[ 'token_type' ] ?? null;
+            $lifetime = $data[ 'expires_in' ] ?? null;
+            if (is_string($lifetime) && ctype_digit($lifetime)) {
+                $lifetime = filter_var($lifetime, FILTER_VALIDATE_INT);
+            }
+            if (!is_string($token) || !preg_match('~^[A-Za-z0-9._+/\~-]+=*$~D', $token)
+                || !is_string($type) || strcasecmp($type, 'Bearer') !== 0
+                || !is_int($lifetime) || $lifetime < 1 || isset($data[ 'error' ])) {
+                $category = ErrorCategory::InvalidResponse;
+                throw new MauticException('Mautic returned an invalid Client Credentials token response.');
+            }
 
-        return $token;
+            $expires = $started + $lifetime - min(30.0, $lifetime / 10);
+            if ($this->now() >= $expires) {
+                throw new MauticException('Mautic returned a Client Credentials token with insufficient remaining lifetime.');
+            }
+            $this->tokens[ $name ] = [ 'identity' => $identity, 'expires' => $expires, 'token' => $token ];
+
+            unset($this->invalidated[ $name ]);
+            $outcome = Outcome::Success;
+            return $token;
+        } finally {
+            if ($name !== null && $action !== null) {
+                $this->observability?->authentication($name, $action, $outcome, $status, $category, $observedAt);
+            }
+        }
     }
 
     public function forget(string $name, #[\SensitiveParameter] ?string $token = null): void
     {
         if ($token === null || ($this->tokens[ $name ][ 'token' ] ?? null) === $token) {
+            $present = isset($this->tokens[ $name ]);
             unset($this->tokens[ $name ]);
+            if ($token === null) {
+                unset($this->invalidated[ $name ]);
+            } elseif ($present) {
+                $this->markInvalidated($name);
+                $this->observability?->authentication($name, AuthenticationAction::TokenInvalidated, Outcome::Success, null, null, hrtime(true));
+            }
         }
+    }
+
+    private function markInvalidated(string $name): void
+    {
+        if ($this->observability === null) {
+            return;
+        }
+        if (count($this->invalidated) >= 128 && !isset($this->invalidated[ $name ])) {
+            array_shift($this->invalidated);
+        }
+        $this->invalidated[ $name ] = true;
     }
 
     /** @return array{string, array<string, mixed>} */

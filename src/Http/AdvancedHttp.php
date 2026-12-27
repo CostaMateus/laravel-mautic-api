@@ -87,7 +87,8 @@ final class AdvancedHttp
     }
 
     public function send(BoundedHttpTransportInterface $transport, #[\SensitiveParameter] RequestInterface $request,
-        #[\SensitiveParameter] array $settings, bool $noProxy, string $connection, string $endpoint): ResponseInterface
+        #[\SensitiveParameter] array $settings, bool $noProxy, string $connection, string $endpoint,
+        ?\CostaMateus\Mautic\Observability\ObservationRuntime $observation = null): ResponseInterface
     {
         $method = $request->getMethod();
         $policy = $settings[ 'retry' ];
@@ -103,13 +104,14 @@ final class AdvancedHttp
                 $timeout = min($timeout, $remaining / 1000);
             }
             try {
-                $response = $transport->send($request, new TransportOptions(
+                $send = fn () => $transport->send($request, new TransportOptions(
                     connectTimeout: min($timeout, $settings[ 'connect_timeout' ]), timeout: $timeout,
                     allowRedirects: false, httpErrors: false, verifyTls: true, disableProxy: $noProxy,
                     maxResponseBytes: $settings[ 'max_response_bytes' ],
                     downloadSink: $settings[ 'download_sink' ] ?? null,
                     downloadErrorBytes: $settings[ 'download_error_bytes' ] ?? null,
                 ));
+                $response = $observation === null ? $send() : $observation->attempt($send);
                 $eligible = in_array($response->getStatusCode(), [ 429, 502, 503, 504 ], true);
                 $retryAfter = $this->retryAfter($response);
             } catch (Errors\FileTransferException $failure) {

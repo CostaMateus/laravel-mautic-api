@@ -5,6 +5,7 @@ namespace CostaMateus\Mautic\Http;
 use Closure;
 use CostaMateus\Mautic\Exceptions\ConfigurationException;
 use LogicException;
+use CostaMateus\Mautic\Observability\Enums\OperationType;
 
 final readonly class PendingRequest
 {
@@ -17,11 +18,11 @@ final readonly class PendingRequest
 
     /** @internal */
     public function __construct(private string $connection, private Closure $dispatch,
-        #[\SensitiveParameter] private array $state = []) {}
+        #[\SensitiveParameter] private array $state = [], private ?Closure $observe = null) {}
 
     private function with(#[\SensitiveParameter] array $state): self
     {
-        return new self($this->connection, $this->dispatch, $state + $this->state);
+        return new self($this->connection, $this->dispatch, $state + $this->state, $this->observe);
     }
 
     public function asForm(): self { return $this->format('form'); }
@@ -87,18 +88,21 @@ final readonly class PendingRequest
     public function download(#[\SensitiveParameter] string $endpoint, #[\SensitiveParameter] string $destination,
         ?int $maxBytes = null, bool $overwrite = false): MauticDownloadResponse
     {
-        $this->validateEndpoint('GET', $endpoint);
-        if (($this->state[ 'format' ] ?? null) === 'multipart' || isset($this->state[ 'body' ])
-            || ($this->state[ 'retry' ][ 'enabled' ] ?? false)) {
-            throw $this->invalid('Conflicting download options.');
-        }
-        $headers = $this->state[ 'headers' ] ?? [];
-        $query = implode('&', array_filter($this->state[ 'query' ] ?? [], static fn (string $part): bool => $part !== ''));
-        $transfer = new DownloadTransfer($destination, $overwrite, $this->state[ 'download_json' ] ?? false,
-            in_array('text/html', array_map('strtolower', $headers[ 'accept' ] ?? []), true),
-            $this->state[ 'download_zip' ] ?? false, $maxBytes);
-        return ($this->dispatch)($this->connection, 'GET', $endpoint, $endpoint.($query === '' ? '' : '?'.$query), $headers, null,
-            array_intersect_key($this->state, array_flip([ 'timeout', 'connect_timeout' ])), $transfer);
+        $operation = function () use ($endpoint, $destination, $maxBytes, $overwrite): MauticDownloadResponse {
+            $this->validateEndpoint('GET', $endpoint);
+            if (($this->state[ 'format' ] ?? null) === 'multipart' || isset($this->state[ 'body' ])
+                || ($this->state[ 'retry' ][ 'enabled' ] ?? false)) {
+                throw $this->invalid('Conflicting download options.');
+            }
+            $headers = $this->state[ 'headers' ] ?? [];
+            $query = implode('&', array_filter($this->state[ 'query' ] ?? [], static fn (string $part): bool => $part !== ''));
+            $transfer = new DownloadTransfer($destination, $overwrite, $this->state[ 'download_json' ] ?? false,
+                in_array('text/html', array_map('strtolower', $headers[ 'accept' ] ?? []), true),
+                $this->state[ 'download_zip' ] ?? false, $maxBytes);
+            return ($this->dispatch)($this->connection, 'GET', $endpoint, $endpoint.($query === '' ? '' : '?'.$query), $headers, null,
+                array_intersect_key($this->state, array_flip([ 'timeout', 'connect_timeout' ])), $transfer);
+        };
+        return $this->observe === null ? $operation() : ($this->observe)(OperationType::Download, 'GET', $operation);
     }
 
     public function withQueryParameters(#[\SensitiveParameter] array $query): self
@@ -162,34 +166,38 @@ final readonly class PendingRequest
 
     public function send(string $method, #[\SensitiveParameter] string $endpoint, #[\SensitiveParameter] array $data = []): MauticHttpResponse
     {
-        $method = strtoupper($method);
-        $this->validateEndpoint($method, $endpoint);
-        $read = $method === 'GET' || $method === 'HEAD';
-        $format = $this->state[ 'format' ] ?? 'form';
-        $explicit = $this->state[ 'body' ] ?? null;
-        if ($explicit !== null && ($read || $data !== [] || $format !== 'json')) {
-            throw $this->invalid('Conflicting HTTP request body options.');
-        }
+        $operation = function () use ($method, $endpoint, $data): MauticHttpResponse {
+            $method = strtoupper($method);
+            $this->validateEndpoint($method, $endpoint);
+            $read = $method === 'GET' || $method === 'HEAD';
+            $format = $this->state[ 'format' ] ?? 'form';
+            $explicit = $this->state[ 'body' ] ?? null;
+            if ($explicit !== null && ($read || $data !== [] || $format !== 'json')) {
+                throw $this->invalid('Conflicting HTTP request body options.');
+            }
 
-        $headers = $this->state[ 'headers' ] ?? [];
-        $query = implode('&', array_filter(($read ? $this->queryParts($data) : []) + ($this->state[ 'query' ] ?? []),
-            static fn (string $part): bool => $part !== ''));
-        $body = null;
-        if ($format === 'multipart') {
-            if (!in_array($method, [ 'POST', 'PUT', 'PATCH' ], true) || ($this->state[ 'retry' ][ 'enabled' ] ?? false)) {
-                throw $this->invalid('Conflicting multipart method or retry policy.');
+            $headers = $this->state[ 'headers' ] ?? [];
+            $query = implode('&', array_filter(($read ? $this->queryParts($data) : []) + ($this->state[ 'query' ] ?? []),
+                static fn (string $part): bool => $part !== ''));
+            $body = null;
+            if ($format === 'multipart') {
+                if (!in_array($method, [ 'POST', 'PUT', 'PATCH' ], true) || ($this->state[ 'retry' ][ 'enabled' ] ?? false)) {
+                    throw $this->invalid('Conflicting multipart method or retry policy.');
+                }
+                $body = new MultipartUpload($this->state[ 'attachments' ] ?? [], $data);
+            } elseif (!$read && ($data !== [] || $explicit !== null || $format === 'json')) {
+                try {
+                    $body = $format === 'json' ? ($explicit ?? json_encode($data, JSON_THROW_ON_ERROR)) : http_build_query($data, '', '&');
+                } catch (\Throwable) {
+                    throw $this->invalid('Cannot encode the HTTP request as JSON.');
+                }
+                $headers[ 'content-type' ] = $format === 'json' ? 'application/json' : 'application/x-www-form-urlencoded';
             }
-            $body = new MultipartUpload($this->state[ 'attachments' ] ?? [], $data);
-        } elseif (!$read && ($data !== [] || $explicit !== null || $format === 'json')) {
-            try {
-                $body = $format === 'json' ? ($explicit ?? json_encode($data, JSON_THROW_ON_ERROR)) : http_build_query($data, '', '&');
-            } catch (\Throwable) {
-                throw $this->invalid('Cannot encode the HTTP request as JSON.');
-            }
-            $headers[ 'content-type' ] = $format === 'json' ? 'application/json' : 'application/x-www-form-urlencoded';
-        }
-        return ($this->dispatch)($this->connection, $method, $endpoint, $endpoint.($query === '' ? '' : '?'.$query), $headers, $body,
-            array_intersect_key($this->state, array_flip([ 'timeout', 'connect_timeout', 'retry', 'upload_max' ])));
+            return ($this->dispatch)($this->connection, $method, $endpoint, $endpoint.($query === '' ? '' : '?'.$query), $headers, $body,
+                array_intersect_key($this->state, array_flip([ 'timeout', 'connect_timeout', 'retry', 'upload_max' ])));
+        };
+        $type = ($this->state[ 'format' ] ?? null) === 'multipart' ? OperationType::Upload : OperationType::AdvancedHttp;
+        return $this->observe === null ? $operation() : ($this->observe)($type, $method, $operation);
     }
 
     private function validateEndpoint(string $method, #[\SensitiveParameter] string $endpoint): void
