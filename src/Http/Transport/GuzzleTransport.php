@@ -89,8 +89,8 @@ class GuzzleTransport implements FileTransferTransportInterface
             if ($exceeded) {
                 throw new ResponseSizeExceededException('Mautic response exceeded its size limit.', $status ?? 0);
             }
-            if ($error instanceof FileTransferException || $error->getPrevious() instanceof FileTransferException) {
-                $failure = $error instanceof FileTransferException ? $error : $error->getPrevious();
+            $failure = $error instanceof FileTransferException ? $error : $error->getPrevious();
+            if ($failure instanceof FileTransferException) {
                 throw $failure::forOperation($failure->getMessage(), '', '', $request->getMethod(), $status);
             }
             throw $error;

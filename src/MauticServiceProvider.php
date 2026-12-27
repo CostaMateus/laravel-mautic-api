@@ -105,7 +105,7 @@ class MauticServiceProvider extends ServiceProvider
      */
     protected function registerRoutes( Application $app ) : void
     {
-        if ($app->routesAreCached()) {
+        if ($app->routesAreCached()) { // @phpstan-ignore method.notFound (The Laravel application provides route caching beyond its container contract.)
             return;
         }
 

@@ -13,41 +13,66 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os || 'ubuntu-latest' }}
     continue-on-error: ${{ matrix.experimental }}
     strategy:
       fail-fast: false
       matrix:
         php: ['8.2', '8.3', '8.4', '8.5']
-        laravel: ['^12.0', '^13.0']
+        laravel: ['12.*', '13.*']
         experimental: [false]
+        profile: [Linux Compatibility]
         exclude:
           - php: '8.2'
-            laravel: '^13.0'
+            laravel: '13.*'
         include:
           # Laravel's published support table currently ends at PHP 8.5.
           - php: '8.6'
-            laravel: '^12.0'
+            laravel: '12.*'
             experimental: true
           - php: '8.6'
-            laravel: '^13.0'
+            laravel: '13.*'
             experimental: true
-    name: PHP ${{ matrix.php }} / Laravel ${{ matrix.laravel }}
+          - php: '8.2'
+            laravel: '12.*'
+            experimental: false
+            os: windows-latest
+            profile: Windows Compatibility
+          - php: '8.5'
+            laravel: '13.*'
+            experimental: false
+            os: windows-latest
+            profile: Windows Compatibility
+          - php: '8.2'
+            laravel: '12.*'
+            experimental: false
+            profile: Lowest Dependencies
+            resolution: --prefer-lowest --prefer-stable
+          - php: '8.3'
+            laravel: '13.*'
+            experimental: false
+            profile: Lowest Dependencies
+            resolution: --prefer-lowest --prefer-stable
+    name: ${{ matrix.profile || 'Linux Compatibility' }} / PHP ${{ matrix.php }} / Laravel ${{ matrix.laravel }}
     steps:
       - uses: actions/checkout@v4
       - uses: shivammathur/setup-php@v2
         with:
           php-version: ${{ matrix.php }}
-          extensions: curl, mbstring, pdo_sqlite
+          extensions: curl, fileinfo, mbstring, pdo_sqlite
           coverage: none
           tools: composer:v2
       - name: Lint PHP files
+        shell: bash
         run: find src tests -type f -name '*.php' -print0 | xargs -0 -n1 php -l
       - run: composer validate --strict
       - run: composer require "laravel/framework:${{ matrix.laravel }}" --no-update --no-interaction
-      - run: composer update --prefer-dist --no-progress --no-interaction --no-plugins
-      - run: composer test
-      - run: composer audit
+      - run: composer update --prefer-dist --no-progress --no-interaction --no-plugins ${{ matrix.resolution }}
+      - name: Record resolved minimum dependencies
+        if: matrix.resolution != ''
+        run: composer --no-plugins show --locked
+      - run: composer --no-plugins test
+      - run: composer --no-plugins audit
 
   style:
     name: Code Style
@@ -62,4 +87,22 @@ jobs:
           tools: composer:v2
       - run: composer install --prefer-dist --no-progress --no-interaction --no-plugins
       - name: Check PHP array formatting
-        run: composer format:check
+        run: composer --no-plugins format:check
+
+  analysis:
+    name: Static Analysis
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          extensions: curl, mbstring, pdo_sqlite
+          coverage: none
+          tools: composer:v2
+      - run: composer install --prefer-dist --no-progress --no-interaction --no-plugins
+      - name: PHPStan level 3
+        run: composer --no-plugins analyse
+      - name: PHPStan level 5 diagnostics
+        continue-on-error: true
+        run: composer --no-plugins analyse -- --level=5

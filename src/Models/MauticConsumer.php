@@ -4,6 +4,14 @@ namespace CostaMateus\Mautic\Models;
 
 use Illuminate\Database\Eloquent\Model;
 
+/**
+ * @property string $access_token
+ * @property string|null $refresh_token
+ * @property int $expires
+ * @method static \Illuminate\Database\Eloquent\Builder<static> where(array|string $column, mixed $operator = null, mixed $value = null, string $boolean = 'and')
+ * @method static \Illuminate\Database\Eloquent\Builder<static> whereKey(mixed $id)
+ * @method static static create(array<string, mixed> $attributes)
+ */
 class MauticConsumer extends Model
 {
     /**
@@ -16,7 +24,7 @@ class MauticConsumer extends Model
     /**
      * The attributes that are mass assignable.
      *
-     * @var array
+     * @var list<string>
      */
     protected $fillable = [
         "access_token",
