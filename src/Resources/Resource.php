@@ -13,7 +13,8 @@ abstract class Resource
     protected const NAME = '';
     protected const ENTITY = '';
 
-    public function __construct(private readonly Mautic $manager, protected readonly string $connection) {}
+    public function __construct(private readonly Mautic $manager, protected readonly string $connection,
+        #[\SensitiveParameter] private readonly ?\Closure $beforeSend = null) {}
 
     public function get(int $id): MauticResponse
     {
@@ -112,6 +113,10 @@ abstract class Resource
 
     protected function exchange(string $operation, string $method, #[\SensitiveParameter] string $path, #[\SensitiveParameter] ?array $body, array $expected): array
     {
+        if ($this->beforeSend !== null) {
+            return $this->manager->guardedResourceRequest($this->connection, static::NAME, $operation, $method, $path, $body,
+                $expected, $this->beforeSend);
+        }
         return $this->manager->resourceRequest($this->connection, static::NAME, $operation, $method, $path, $body, $expected);
     }
 

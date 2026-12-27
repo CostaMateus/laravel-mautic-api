@@ -17,6 +17,14 @@ return [
     // Use a shared atomic cache store when multiple hosts use the same token table.
     "token_lock_store" => "file",
     "http" => \CostaMateus\Mautic\Http\AdvancedHttp::DEFAULTS,
+    "sync" => [
+        'models' => [],
+        'queue_connection' => null,
+        'queue' => null,
+        'lock_store' => null,
+        'lock_ttl' => 180,
+        'job_timeout' => 60,
+    ],
 
     /*
     |--------------------------------------------------------------------------
