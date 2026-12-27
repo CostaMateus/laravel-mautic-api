@@ -22,6 +22,12 @@ return [
         "observe_fakes" => false,
     ],
     "http" => \CostaMateus\Mautic\Http\AdvancedHttp::DEFAULTS,
+    "webhooks" => [
+        'receivers' => [],
+        'max_body_bytes' => 1048576,
+        'max_events' => 100,
+        'replay_ttl' => 86400,
+    ],
     "sync" => [
         'models' => [],
         'queue_connection' => null,
