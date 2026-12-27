@@ -31,7 +31,7 @@ locally and remains unreleased.
 
 ## 4. Compatibility and quality
 
-Keep the existing regression suite and Composer audit. Expand Linux and Windows checks and exercise both minimum and recent supported dependencies. Adopt static analysis and automated style checks in focused changes. Preserve the current PHP and Laravel support policy and keep PHP 8.6 checks experimental until confirmed. [Laravel support policy](https://laravel.com/docs/13.x/releases#support-policy)
+The [quality workflow](../testing.md) retains the Linux matrix and adds representative Windows jobs, minimum dependency profiles, and PHPStan level 3 with an informational level 5 run. The expanded workflow is configured locally and awaits GitHub Actions validation. PHP 8.6 remains experimental. [Laravel support policy](https://laravel.com/docs/13.x/releases#support-policy)
 
 ## 5. Incoming events and operations
 

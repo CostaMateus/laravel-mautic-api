@@ -9,6 +9,8 @@ Install dependencies with Composer and run the regression suite.
 composer install
 composer validate --strict
 composer test
+composer analyse
+composer analyse -- --level=5
 ```
 
 The advanced HTTP checks exercise a loopback server for request encoding, timeouts,
@@ -17,7 +19,11 @@ transport, clock and sleeper so those checks do not rely on long network delays.
 
 The [compatibility script](../tests/compatibility.php) uses SQLite and an HTTP server on loopback. Enable cURL, mbstring, and PDO SQLite for local runs. The suite checks provider bindings and routing, request and return contracts, Basic Authentication without a token table, and OAuth authorization and refresh. The unreleased connection changes add checks for alternating named connections, legacy data, and migration rollback.
 
-The [workflow](../.github/workflows/php.yml) pairs PHP 8.2–8.5 with supported Laravel 12 and 13 versions. Laravel 13 requires PHP 8.3 or newer within this matrix. PHP 8.6 jobs are experimental. The compatibility script reports known upstream PHP 8.6
+PHPStan analyses all of `src/` at level 3. The level 5 report is informational. Identifier-specific exceptions require a justification for the affected Laravel or package extension point.
+
+The [workflow](../.github/workflows/php.yml) pairs PHP 8.2–8.5 with supported Laravel 12 and 13 versions on Linux. Windows covers PHP 8.2 with Laravel 12 and PHP 8.5 with Laravel 13. Linux also checks minimum dependencies on PHP 8.2 with Laravel 12 and PHP 8.3 with Laravel 13 using `composer update --prefer-lowest --prefer-stable`. The minimum jobs record the selected versions with `composer show --locked`. Composer's security policy still applies, so the selected versions can be newer than the declared lower bounds.
+
+Laravel 13 requires PHP 8.3 or newer within this matrix. PHP 8.6 jobs are experimental. The compatibility script reports known upstream PHP 8.6
 diagnostics emitted by Laravel 12 (native deprecations for container
 `spl_object_hash()` and string helpers `mb_split()`, and an `E_WARNING` for
 the array session handler's missing future PHP 9 methods `create_sid()` and
