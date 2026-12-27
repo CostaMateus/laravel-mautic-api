@@ -63,7 +63,7 @@ class MauticFactory
             $result = $operation($token);
         } catch (\CostaMateus\Mautic\Exceptions\ResponseSizeExceededException|\CostaMateus\Mautic\Exceptions\AuthenticationException|\CostaMateus\Mautic\Exceptions\FileTransferException $error) {
             if ($error->getStatusCode() === 401) {
-                $tokens->forget($config[ 'name' ], $token);
+                $tokens->forgetForConfig($config, $token);
             }
             throw $error;
         } catch (GuzzleException $e) {
@@ -73,7 +73,7 @@ class MauticFactory
             throw new MauticException('Mautic Client Credentials API request failed.');
         }
         if ($result === 401 || ($result instanceof ResponseInterface && $result->getStatusCode() === 401)) {
-            $tokens->forget($config[ 'name' ], $token);
+            $tokens->forgetForConfig($config, $token);
         }
 
         return $result;

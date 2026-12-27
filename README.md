@@ -15,6 +15,7 @@ See the [technical roadmap](docs/roadmap/technical-roadmap.md) for planned packa
 See [request fakes](docs/request-fakes.md) for the unreleased Laravel testing API.
 See [Eloquent contact synchronization](docs/eloquent-sync.md) for the opt-in integration under local validation.
 See [Laravel Notifications](docs/notifications.md) for the opt-in Mautic notification channel.
+See [incoming webhooks and shared Client Credentials caching](docs/webhooks.md) for the opt-in integrations.
 
 ## Upgrading from 4.x to 5.x
 
