@@ -396,6 +396,14 @@ class Mautic extends AbstractManager
     public function resourceRequest(string $connection, string $resource, string $operation, string $method, #[\SensitiveParameter] string $path,
         #[\SensitiveParameter] ?array $body, array $expected): array
     {
+        return $this->guardedResourceRequest($connection, $resource, $operation, $method, $path, $body, $expected, null);
+    }
+
+    /** @internal */
+    public function guardedResourceRequest(string $connection, string $resource, string $operation, string $method,
+        #[\SensitiveParameter] string $path, #[\SensitiveParameter] ?array $body, array $expected,
+        #[\SensitiveParameter] ?\Closure $beforeSend): array
+    {
         try {
             $config = $this->getConnectionConfig($connection);
             if (!in_array($config[ 'version' ] ?? null, [ 'OAuth2', 'BasicAuth' ], true)) {
@@ -409,7 +417,18 @@ class Mautic extends AbstractManager
                 throw new InvalidArgumentException();
             }
             $config[ '_mautic_response' ] = ResponseInterface::class;
-            $response = $this->dispatchRequest($connection, $config, $method, $path, $body);
+            $send = null;
+            if ($beforeSend !== null) {
+                if ($this->requestFake !== null) {
+                    $beforeSend();
+                } else {
+                    $send = function (#[\SensitiveParameter] ?string $token) use ($beforeSend, $config, $method, $path, $body) {
+                        $beforeSend();
+                        return $this->factory->callConnection($config, $method, $path, $body, $token);
+                    };
+                }
+            }
+            $response = $this->dispatchRequest($connection, $config, $method, $path, $body, $send);
         } catch (InvalidArgumentException) {
             throw Errors\ConfigurationException::forOperation('Invalid Mautic connection configuration.', $connection, $resource, $operation);
         } catch (GuzzleException $e) {
@@ -417,6 +436,8 @@ class Mautic extends AbstractManager
                 && ($e->getHandlerContext()[ 'errno' ] ?? null) === 28;
             $exception = $timeout ? Errors\TimeoutException::class : Errors\TransportException::class;
             throw $exception::forOperation('Mautic API communication failed.', $connection, $resource, $operation);
+        } catch (Errors\ContactSyncException $failure) {
+            throw $failure;
         } catch (MauticException) {
             throw Errors\AuthenticationException::forOperation('Mautic authentication failed.', $connection, $resource, $operation);
         }

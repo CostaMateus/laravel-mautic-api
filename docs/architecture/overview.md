@@ -13,6 +13,7 @@ The service provider registers the facade, connection manager, factory, and OAut
 | Integrated, unreleased | Bounded multipart uploads, streaming file downloads and optional ZIP validation. |
 | Implemented locally, unreleased | [Request fakes](../request-fakes.md) intercept managed operations before authentication and reuse response and file processing. |
 | Planned | Optional Laravel integrations. See the [roadmap](../roadmap/technical-roadmap.md). |
+| Local implementation under validation | [Eloquent contact synchronization](../eloquent-sync.md) uses typed Contacts, an opt-in model contract and database-backed write intentions. |
 
 The connection identity combines the configured name, base URL, and OAuth client identifier. The native PHP session binds authorization to that identity. When the route uses Laravel session middleware, the callback also checks the initiating Laravel session and user. The application is responsible for authorizing the registration route. See [administrative setup](../../README.md#protect-the-oauth-registration-route). Token refresh rechecks storage after acquiring a connection-specific lock. Workers on different hosts sharing a token table need the same shared atomic lock store. [Laravel atomic locks](https://laravel.com/docs/12.x/cache#atomic-locks)
 

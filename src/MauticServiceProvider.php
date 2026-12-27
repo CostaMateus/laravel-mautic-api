@@ -21,6 +21,10 @@ class MauticServiceProvider extends ServiceProvider
             __DIR__."/config/mautic.php" => base_path( "config/mautic.php" ),
             __DIR__."/migrations" => $this->app->databasePath()."/migrations",
         ] );
+        $migration = '2026_12_24_000000_create_mautic_contact_syncs_table.php';
+        $this->publishes([
+            __DIR__.'/sync-migrations/'.$migration => $this->app->databasePath().'/migrations/'.$migration,
+        ], 'mautic-contact-sync-migrations');
     }
 
     /**

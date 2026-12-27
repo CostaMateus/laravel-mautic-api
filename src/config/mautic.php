@@ -22,6 +22,14 @@ return [
         "observe_fakes" => false,
     ],
     "http" => \CostaMateus\Mautic\Http\AdvancedHttp::DEFAULTS,
+    "sync" => [
+        'models' => [],
+        'queue_connection' => null,
+        'queue' => null,
+        'lock_store' => null,
+        'lock_ttl' => 180,
+        'job_timeout' => 60,
+    ],
 
     /*
     |--------------------------------------------------------------------------

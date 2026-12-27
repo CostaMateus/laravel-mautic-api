@@ -24,6 +24,8 @@ locally and remains unreleased.
 
 ## 3. Laravel integrations
 
+[Eloquent contact synchronization](../eloquent-sync.md) is under local validation.
+
 - **Eloquent synchronization.** Make field mapping, remote deletion, and connection choice opt-in. Dispatch jobs after commit, track remote identities, and verify duplicate prevention, retry behavior, and recovery after partial failure. [Laravel queues and database transactions](https://laravel.com/docs/12.x/queues#jobs-and-database-transactions)
 - **Notifications.** Support selecting a connection, Mautic email template, recipient, and personalization tokens. Verify delivery to a test contact and define how missing recipients and API failures are reported. [Laravel notifications](https://laravel.com/docs/12.x/notifications) · [Mautic emails](https://devdocs.mautic.org/en/7.3/rest_api/emails.html)
 

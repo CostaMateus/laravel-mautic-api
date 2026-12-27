@@ -3,6 +3,18 @@
 // One file doubles as a local HTTP server; no Mautic credentials or external calls.
 if (PHP_SAPI === 'cli-server') {
     header('Content-Type: application/json');
+    if (preg_match('#^/sync-gateway/api/contacts/(90[1-3])(?:/edit|/delete)?$#D', $_SERVER[ 'REQUEST_URI' ], $contact)) {
+        if ($_SERVER[ 'REQUEST_METHOD' ] === 'GET') {
+            echo json_encode([ 'contact' => [ 'id' => (int) $contact[ 1 ] ] ]);
+        } elseif ($contact[ 1 ] === '903') {
+            echo '{';
+        } else {
+            header('Content-Type: text/html');
+            http_response_code(404);
+            echo '<html>synthetic-gateway-diagnostic</html>';
+        }
+        return;
+    }
     if (str_starts_with($_SERVER[ 'REQUEST_URI' ], '/advanced/api/')) {
         $path = parse_url($_SERVER[ 'REQUEST_URI' ], PHP_URL_PATH);
         if (str_ends_with($path, '/slow')) {
@@ -1793,6 +1805,631 @@ try {
         }
     };
 
+    $tests[ 'Eloquent contact sync is opt-in and publishes its migration separately' ] = static function () use ($app) {
+        check(interface_exists(\CostaMateus\Mautic\Contracts\SynchronizesMauticContact::class), 'Missing Eloquent sync contract');
+        check(trait_exists(\CostaMateus\Mautic\Eloquent\SyncsMauticContact::class), 'Missing Eloquent sync trait');
+        check($app[ 'config' ]->get('mautic.sync.models') === [], 'Eloquent synchronization is globally enabled');
+        $paths = \Illuminate\Support\ServiceProvider::pathsToPublish(
+            \CostaMateus\Mautic\MauticServiceProvider::class, 'mautic-contact-sync-migrations',
+        );
+        check(count($paths) === 1 && str_contains(array_key_first($paths), 'mautic_contact_syncs'),
+            'Synchronization migration is missing or mixes OAuth migrations');
+        check(!$app[ 'db' ]->connection()->getSchemaBuilder()->hasTable('mautic_contact_syncs'),
+            'Synchronization migration was applied implicitly');
+    };
+
+    $tests[ 'Eloquent sync uses persisted fields after commit and blocks ambiguous writes' ] = static function () use ($app, $address) {
+        $config = $app[ 'config' ];
+        $old = $config->get('mautic.sync');
+        $fixture = new class extends \Illuminate\Database\Eloquent\Model implements \CostaMateus\Mautic\Contracts\SynchronizesMauticContact {
+            use \CostaMateus\Mautic\Eloquent\SyncsMauticContact;
+            use \Illuminate\Database\Eloquent\SoftDeletes;
+            protected $table = 'sync_fixtures';
+            protected $guarded = [];
+            public $timestamps = false;
+            public ?string $targetOverride = null;
+            public function mauticSyncModelType(): string { return 'fixture'; }
+            public function mauticSyncConnection(): string { return $this->targetOverride ?? 'sync-fixture'; }
+            public function shouldDeleteMauticContact(): bool { return true; }
+            public function mauticSyncIncarnation(): string { return $this->incarnation; }
+            public function mauticSyncFieldMap(): array
+            {
+                if ($this->given === 'hook-error-fixture') {
+                    throw new RuntimeException('synthetic-secret-from-consumer-hook');
+                }
+                return [ 'firstname' => 'given', 'lastname' => 'surname' ];
+            }
+            public function transformMauticSyncField(string $alias, mixed $value): string|int|float|bool|null|\CostaMateus\Mautic\Eloquent\FieldValue
+            {
+                return $value === 'clear' ? \CostaMateus\Mautic\Eloquent\FieldValue::Clear : $value;
+            }
+        };
+        $config->set('mautic.sync.models', [ 'fixture' => $fixture::class ]);
+        $config->set('mautic.sync.lock_store', 'file');
+        $config->set('mautic.connections.sync-fixture', [
+            'version' => 'BasicAuth', 'baseUrl' => 'https://synthetic.invalid', 'sync_instance_id' => 'test-instance',
+            'username' => 'fixture', 'password' => 'fixture',
+        ]);
+        $config->set('mautic.connections.sync-other', [
+            'version' => 'BasicAuth', 'baseUrl' => 'https://different.invalid', 'sync_instance_id' => 'other-instance',
+        ]);
+        $config->set('queue.default', 'sync');
+        $config->set('queue.connections.sync', [ 'driver' => 'sync', 'after_commit' => true ]);
+        $config->set('database.connections.sync_other', [ 'driver' => 'sqlite', 'database' => ':memory:', 'prefix' => '' ]);
+        $app->register(\Illuminate\Bus\BusServiceProvider::class);
+        $app->register(\Illuminate\Queue\QueueServiceProvider::class);
+        \Illuminate\Database\Eloquent\Model::setConnectionResolver($app[ 'db' ]);
+        \Illuminate\Database\Eloquent\Model::setEventDispatcher($app[ 'events' ]);
+        $db = $app[ 'db' ]->connection();
+        $other = $app[ 'db' ]->connection('sync_other');
+        $migration = require $GLOBALS[ 'root' ].'/src/sync-migrations/2026_12_24_000000_create_mautic_contact_syncs_table.php';
+        $migration->up();
+        $schema = $db->getSchemaBuilder();
+        $schema->create('sync_fixtures', static function (\Illuminate\Database\Schema\Blueprint $table): void {
+            $table->increments('id');
+            $table->string('incarnation');
+            $table->string('given');
+            $table->string('surname')->nullable();
+            $table->string('private');
+            $table->softDeletes();
+        });
+        $manager = $app->make('mautic');
+        try {
+            $fake = $manager->fake();
+            $passive = new class extends \Illuminate\Database\Eloquent\Model {
+                use \CostaMateus\Mautic\Eloquent\SyncsMauticContact;
+                protected $table = 'sync_fixtures';
+                protected $guarded = [];
+                public $timestamps = false;
+            };
+            $passive->fill([ 'incarnation' => 'without-contract', 'given' => 'Passive', 'private' => 'fixture' ])->save();
+            $passive->update([ 'given' => 'Still passive' ]);
+            $passive->delete();
+            $fake->assertNothingSent();
+            check($db->table('mautic_contact_syncs')->count() === 0, 'A model without the opt-in contract created a link');
+
+            $fake = $manager->fake([
+                'POST contacts/new' => $manager->jsonResponse([ 'contact' => [ 'id' => 789 ] ], 201),
+                'PATCH contacts/789/edit' => $manager->sequence([
+                    $manager->jsonResponse([ 'contact' => [ 'id' => 789 ] ]),
+                    $manager->jsonResponse([ 'contact' => [ 'id' => 987 ] ]),
+                ]),
+            ]);
+            $db->beginTransaction();
+            $db->beginTransaction();
+            $fixture->fill([ 'incarnation' => 'first', 'given' => 'Example', 'private' => 'synthetic secret' ]);
+            $fixture->save();
+            $db->commit();
+            $fake->assertNothingSent();
+            $other->beginTransaction();
+            $db->commit();
+            $fake->assertSentCount(1);
+            $other->rollBack();
+            $fake->assertSentCount(1);
+            $fake->assertSent(static fn ($request) => $request->data() === [ 'firstname' => 'Example' ]);
+            check($fixture->mauticSyncStatus()->state === \CostaMateus\Mautic\Eloquent\ContactSyncState::Synchronized,
+                'Committed fixture creation did not synchronize');
+            $db->beginTransaction();
+            $db->beginTransaction();
+            $fixture->update([ 'given' => 'Discarded' ]);
+            $db->commit();
+            $db->rollBack();
+            $fake->assertSentCount(1);
+            $fixture->refresh();
+            $fixture->update([ 'private' => 'not mapped' ]);
+            $fake->assertSentCount(1);
+            $fixture->update([ 'surname' => 'clear' ]);
+            $fake->assertSent(static fn ($request) => $request->method() === 'PATCH' && ($request->data()[ 'overwriteWithBlank' ] ?? null) === 1);
+            $fixture->update([ 'given' => 'Ambiguous' ]);
+            check($fixture->mauticSyncStatus()->state === \CostaMateus\Mautic\Eloquent\ContactSyncState::Indeterminate,
+                'A mismatched PATCH result did not block the link');
+            $fixture->update([ 'given' => 'Still blocked' ]);
+            $fake->assertSentCount(3);
+            $state = $fixture->mauticSyncStatus();
+            $service = $app->make(\CostaMateus\Mautic\Eloquent\ContactSynchronization::class);
+            try {
+                $service->confirmRemoteAbsence('sqlite', $state->id, $state->stateVersion - 1);
+                throw new RuntimeException('A stale reconciliation modified the link');
+            } catch (\CostaMateus\Mautic\Exceptions\ContactSyncException $failure) {
+                check($failure->errorCode === 'state_conflict', 'A stale reconciliation was not rejected');
+            }
+            $deduplicated = $fixture->newInstance([
+                'incarnation' => 'synthetic-private-incarnation-for-trace', 'given' => 'Example', 'private' => 'fixture',
+            ]);
+            $fake = $manager->fake([ 'POST contacts/new' => $manager->jsonResponse([ 'contact' => [ 'id' => 789 ] ], 200) ]);
+            $deduplicated->save();
+            $fake->assertSentCount(1);
+            check($deduplicated->mauticSyncStatus()->state === \CostaMateus\Mautic\Eloquent\ContactSyncState::Indeterminate,
+                'HTTP 200 from a POST was not treated as ambiguous');
+            $collision = $fixture->newInstance([ 'incarnation' => 'third', 'given' => 'Example', 'private' => 'fixture' ]);
+            $fake = $manager->fake([ 'POST contacts/new' => $manager->jsonResponse([ 'contact' => [ 'id' => 789 ] ], 201) ]);
+            $collision->save();
+            check($collision->mauticSyncStatus()->errorCode === 'remote_identity_conflict',
+                'A second link acquired an already-owned remote ID');
+            $fake->assertSentCount(1);
+            $collision->forceDelete();
+            $fake->assertSentCount(1);
+            $thirdFixture = $fixture->newInstance([ 'incarnation' => 'fourth', 'given' => 'Before race', 'private' => 'fixture' ]);
+            $fake = $manager->fake([
+                'POST contacts/new' => function () use ($app, $db, $service, $thirdFixture, $manager) {
+                    $link = $db->table('mautic_contact_syncs')->where('incarnation', 'fourth')->first();
+                    check($link->attempt !== null, 'POST began without a durable marker');
+                    $app[ 'cache' ]->store('file')->getStore()->lock('mautic-contact-sync:'.$link->scope)->forceRelease();
+                    $service->execute('sqlite', $link->id);
+                    $manager->assertSentCount(1);
+                    $thirdFixture->newQuery()->findOrFail($thirdFixture->getKey())->update([ 'given' => 'After race' ]);
+                    return $manager->jsonResponse([ 'contact' => [ 'id' => 790 ] ], 201);
+                },
+                'PATCH contacts/790/edit' => $manager->jsonResponse([ 'contact' => [ 'id' => 790 ] ]),
+            ]);
+            $thirdFixture->save();
+            $fake->assertSentCount(2);
+            $fake->assertSent(static fn ($request) => $request->method() === 'PATCH' && ($request->data()[ 'firstname' ] ?? null) === 'After race');
+            $raced = $thirdFixture->mauticSyncStatus();
+            check($raced->state === \CostaMateus\Mautic\Eloquent\ContactSyncState::Synchronized
+                && $raced->desiredRevision === $raced->appliedRevision, 'The newer revision was not applied after the claimed revision');
+            $fake = $manager->fake();
+            $thirdFixture->targetOverride = 'sync-other';
+            $thirdFixture->forceDelete();
+            $fake->assertNothingSent();
+            check($thirdFixture->mauticSyncStatus()->state === \CostaMateus\Mautic\Eloquent\ContactSyncState::Detached,
+                'Deletion was authorized against an earlier destination');
+            $eligible = $fixture->newInstance([ 'incarnation' => 'empty-update', 'given' => 'Initial', 'private' => 'fixture' ]);
+            $manager->fake([ 'POST contacts/new' => $manager->jsonResponse([ 'contact' => [ 'id' => 791 ] ], 201) ]);
+            $eligible->save();
+            $previousRevision = $eligible->mauticSyncStatus()->desiredRevision;
+            $fake = $manager->fake();
+            $eligible->update([ 'given' => '', 'surname' => null ]);
+            $fake->assertNothingSent();
+            $status = $eligible->mauticSyncStatus();
+            check($status->state === \CostaMateus\Mautic\Eloquent\ContactSyncState::Synchronized
+                && $status->desiredRevision === $previousRevision + 1
+                && $status->desiredRevision === $status->appliedRevision, 'An empty update did not converge locally');
+            $fake = $manager->fake([ 'DELETE contacts/791/delete' => $manager->response('<html>Proxy route missing</html>', 404) ]);
+            $eligible->forceDelete();
+            $fake->assertSentCount(1);
+            $status = $eligible->mauticSyncStatus();
+            check($status->state === \CostaMateus\Mautic\Eloquent\ContactSyncState::Indeterminate && $status->httpStatus === 404,
+                'An unattributed 404 was considered proof of removal');
+            check((int) $db->table('mautic_contact_syncs')->where('id', $status->id)->value('remote_id') === 791,
+                'An unattributed 404 discarded the established remote identity');
+            $service->execute('sqlite', $status->id);
+            $fake->assertSentCount(1);
+            $crashed = $fixture->newInstance([ 'incarnation' => 'persist-failure', 'given' => 'Synthetic', 'private' => 'fixture' ]);
+            $fake = $manager->fake([
+                'POST contacts/new' => $manager->jsonResponse([ 'contact' => [ 'id' => 792 ] ], 201),
+            ]);
+            $db->unprepared("CREATE TRIGGER sync_fixture_fail_completion BEFORE UPDATE ON mautic_contact_syncs
+                WHEN OLD.incarnation = 'persist-failure' AND OLD.attempt IS NOT NULL AND NEW.attempt IS NULL
+                BEGIN SELECT RAISE(ABORT, 'synthetic completion failure'); END");
+            try {
+                $crashed->save();
+                $fake->assertSentCount(1);
+                $status = $crashed->mauticSyncStatus();
+                $record = $db->table('mautic_contact_syncs')->where('id', $status->id)->first();
+                check($record->attempt !== null && $record->remote_id === null, 'Failed completion lost the durable attempt');
+                $service->execute('sqlite', $status->id);
+                $fake->assertSentCount(1);
+            } finally {
+                $db->unprepared('DROP TRIGGER sync_fixture_fail_completion');
+            }
+            $db->table('sync_fixtures')->where('id', $crashed->getKey())->delete();
+            $reused = $fixture->newInstance([
+                'id' => $crashed->getKey(), 'incarnation' => 'reused-key', 'given' => 'Replacement fixture', 'private' => 'fixture',
+            ]);
+            $reused->save();
+            $fake->assertSentCount(1);
+            check($reused->mauticSyncStatus()->errorCode === 'unresolved_incarnation',
+                'An unresolved attempt did not block reuse of its local key');
+
+            $mutable = $fixture->fresh();
+            check($mutable !== null, 'The linked identity fixture is missing');
+            if ($mutable !== null) {
+                $mutable->incarnation = 'changed-incarnation';
+                try {
+                    $mutable->save();
+                    throw new RuntimeException('The linked incarnation was mutable');
+                } catch (\CostaMateus\Mautic\Exceptions\ContactSyncException $failure) {
+                    check($failure->errorCode === 'identity_changed', 'The incarnation check reported the wrong failure');
+                }
+                $mutable->refresh();
+                $originalKey = $mutable->getKey();
+                $mutable->setAttribute($mutable->getKeyName(), $originalKey + 1000);
+                try {
+                    $mutable->save();
+                    throw new RuntimeException('The linked primary key was mutable');
+                } catch (\CostaMateus\Mautic\Exceptions\ContactSyncException $failure) {
+                    check($failure->errorCode === 'identity_changed', 'The primary-key check reported the wrong failure');
+                }
+                check($fixture->newQuery()->find($originalKey) !== null
+                    && $fixture->newQuery()->find($originalKey + 1000) === null, 'A rejected mutation changed the persisted key');
+            }
+            $soft = $fixture->newInstance([ 'incarnation' => 'soft-during-write', 'given' => 'Fixture', 'private' => 'fixture' ]);
+            $fake = $manager->fake([
+                'POST contacts/new' => function () use ($soft, $manager) {
+                    $soft->newQuery()->findOrFail($soft->getKey())->delete();
+                    return $manager->jsonResponse([ 'contact' => [ 'id' => 793 ] ], 201);
+                },
+                'PATCH contacts/793/edit' => $manager->jsonResponse([ 'contact' => [ 'id' => 793 ] ]),
+            ]);
+            $soft->save();
+            $soft = $soft->newQueryWithoutScopes()->findOrFail($soft->getKey());
+            $fake->assertSentCount(1);
+            $paused = $soft->mauticSyncStatus();
+            $service->execute('sqlite', $paused->id);
+            $fake->assertSentCount(1);
+            $row = $db->table('mautic_contact_syncs')->where('id', $paused->id)->first();
+            check($soft->trashed() && (bool) $row->paused && (int) $row->remote_id === 793 && $row->attempt === null,
+                'Soft Delete discarded a successful in-flight result or failed to pause follow-up writes');
+            $soft->restore();
+            $fake->assertSentCount(2);
+            check($soft->mauticSyncStatus()->state === \CostaMateus\Mautic\Eloquent\ContactSyncState::Synchronized,
+                'Restoring a paused record did not resume its existing link');
+            $oldLink = $soft->mauticSyncStatus();
+            $soft->detachMauticContact($oldLink->stateVersion);
+            $authorizationVersion = $soft->mauticSyncStatus()->stateVersion;
+            $soft->allowMauticContactCreation($authorizationVersion);
+            $fake = $manager->fake([ 'POST contacts/new' => $manager->response('', 503) ]);
+            $soft->requestMauticSync();
+            $newLink = $soft->mauticSyncStatus();
+            $fake->assertSentCount(1);
+            check($newLink->id !== $oldLink->id && $newLink->state === \CostaMateus\Mautic\Eloquent\ContactSyncState::Indeterminate,
+                'Explicit creation did not preserve the former link and ambiguous outcome');
+            $row = $db->table('mautic_contact_syncs')->where('id', $newLink->id)->first();
+            check(!(bool) $row->creation_authorized, 'Creation authorization was not consumed');
+            try {
+                $soft->allowMauticContactCreation($authorizationVersion);
+                throw new RuntimeException('A consumed authorization was accepted again');
+            } catch (\CostaMateus\Mautic\Exceptions\ContactSyncException) {}
+            $service->execute('sqlite', $newLink->id);
+            $fake->assertSentCount(1);
+
+            $reconciliation = $deduplicated->mauticSyncStatus();
+            $configKey = 'mautic.connections.sync-fixture.sync_instance_id';
+            $previousIdentity = $config->get($configKey);
+            $traceSetting = ini_get('zend.exception_ignore_args');
+            ini_set('zend.exception_ignore_args', '0');
+            $config->set($configKey, 'changed-before-reconciliation');
+            try {
+                check(ini_get('zend.exception_ignore_args') === '0', 'The reconciliation trace test requires visible arguments');
+                $service->confirmRemoteContact('sqlite', $reconciliation->id, 794, $reconciliation->stateVersion);
+                throw new RuntimeException('The changed destination passed before reconciliation');
+            } catch (\CostaMateus\Mautic\Exceptions\ContactSyncException $failure) {
+                check($failure->errorCode === 'remote_destination_changed'
+                    && !str_contains(print_r($failure->getTrace(), true), 'synthetic-private-incarnation-for-trace'),
+                    'A reconciliation exception exposed the persisted incarnation in its arguments');
+            } finally {
+                $config->set($configKey, $previousIdentity);
+                ini_set('zend.exception_ignore_args', (string) $traceSetting);
+            }
+            $fake = $manager->fake([
+                'GET contacts/794' => static function () use ($config, $configKey, $manager) {
+                    $config->set($configKey, 'changed-during-reconciliation');
+                    return $manager->jsonResponse([ 'contact' => [ 'id' => 794 ] ]);
+                },
+            ]);
+            try {
+                $service->confirmRemoteContact('sqlite', $reconciliation->id, 794, $reconciliation->stateVersion);
+                throw new RuntimeException('Reconciliation accepted a response from a changed instance');
+            } catch (\CostaMateus\Mautic\Exceptions\ContactSyncException $failure) {
+                check($failure->errorCode === 'remote_identity_unconfirmed', 'Configuration drift reported the wrong failure');
+            } finally {
+                $config->set($configKey, $previousIdentity);
+            }
+            $after = $deduplicated->mauticSyncStatus();
+            $fake->assertSentCount(1);
+            check($after->stateVersion === $reconciliation->stateVersion && $after->state === $reconciliation->state,
+                'Configuration drift mutated the earlier link');
+            $stringModel = new class extends \Illuminate\Database\Eloquent\Model implements \CostaMateus\Mautic\Contracts\SynchronizesMauticContact {
+                use \CostaMateus\Mautic\Eloquent\SyncsMauticContact;
+                protected $table = 'sync_string_fixtures';
+                protected $guarded = [];
+                protected $keyType = 'string';
+                public $incrementing = false;
+                public $timestamps = false;
+                protected $casts = [ 'enabled' => 'boolean', 'quantity' => 'integer' ];
+                public function mauticSyncModelType(): string { return 'string-fixture'; }
+                public function mauticSyncConnection(): string { return 'sync-other'; }
+                public function mauticSyncIncarnation(): string { return $this->generation ?? $this->getKey(); }
+                public function mauticSyncRequiredFields(): array { return [ 'firstname' ]; }
+                public function mauticSyncFieldMap(): array
+                {
+                    return [ ($this->invalid_alias ?? 'firstname') => 'given', 'enabled' => 'enabled', 'quantity' => 'quantity' ];
+                }
+            };
+            $config->set('mautic.sync.models.string-fixture', $stringModel::class);
+            $schema->create('sync_string_fixtures', static function (\Illuminate\Database\Schema\Blueprint $table): void {
+                $table->string('id')->primary();
+                $table->string('generation')->nullable();
+                $table->string('given')->nullable();
+                $table->boolean('enabled');
+                $table->integer('quantity');
+                $table->string('invalid_alias')->nullable();
+            });
+            $fake = $manager->fake([
+                'POST contacts/new' => $manager->sequence([
+                    $manager->jsonResponse([ 'contact' => [ 'id' => 795 ] ], 201),
+                    $manager->jsonResponse([ 'contact' => [ 'id' => 796 ] ], 201),
+                ]),
+            ]);
+            foreach ([ (string) \Illuminate\Support\Str::uuid(), '01ARZ3NDEKTSV4RRFFQ69G5FAV' ] as $key) {
+                $string = $stringModel->newInstance([ 'id' => $key, 'given' => 'Fixture', 'enabled' => false, 'quantity' => 0 ]);
+                $string->save();
+                $link = $string->mauticSyncStatus();
+                $row = $db->table('mautic_contact_syncs')->where('id', $link->id)->first();
+                check($link->state === \CostaMateus\Mautic\Eloquent\ContactSyncState::Synchronized
+                    && $row->local_key === $key && !(bool) $row->integer_key, 'The string key did not round-trip');
+            }
+            $fake->assertSentCount(2);
+            foreach ($fake->recorded() as $request) {
+                check($request->connection() === 'sync-other'
+                    && $request->data() === [ 'firstname' => 'Fixture', 'enabled' => 0, 'quantity' => 0 ],
+                    'False or zero was omitted or not normalized');
+            }
+            $realDatabase = $db->getDatabaseName();
+            try {
+                $db->setDatabaseName('synthetic-reconfigured-database');
+                $service->status('sqlite', $link->id);
+                throw new RuntimeException('The database locator accepted a different configured database');
+            } catch (\CostaMateus\Mautic\Exceptions\ContactSyncException $failure) {
+                check($failure->errorCode === 'database_identity_changed', 'Database remapping was not reported safely');
+            } finally {
+                $db->setDatabaseName($realDatabase);
+            }
+            try {
+                $service->status('sync_other', $link->id);
+                throw new RuntimeException('The missing synchronization table unexpectedly resolved a link');
+            } catch (\CostaMateus\Mautic\Exceptions\ContactSyncException $failure) {
+                check($failure->errorCode === 'persistence_failure' && $failure->getPrevious() === null
+                    && !str_contains($failure->getMessage(), $link->id) && !str_contains($failure->getMessage(), 'SELECT'),
+                    'The service exposed database details in a persistence exception');
+            }
+            $invalidAliases = [
+                'id', 'owner', 'tags', 'companies', 'stage', 'overwriteWithBlank', 'overwritewithblank',
+                'createdby', 'modifiedby', 'dateidentified', 'lastactive', 'ipaddress', 'donotcontact',
+                'frequencyrules', 'company', 'points', '0', 'firstname[0]', 'first.name', 'first name', '', "firstname\n",
+            ];
+            foreach ([ null, ...$invalidAliases ] as $alias) {
+                $invalidModel = $stringModel->newInstance([
+                    'id' => (string) \Illuminate\Support\Str::uuid(), 'given' => $alias === null ? null : 'Fixture',
+                    'enabled' => true, 'quantity' => 0, 'invalid_alias' => $alias,
+                ]);
+                $invalidModel->save();
+                $code = $alias === null ? 'required_field_missing' : 'invalid_field_map';
+                check($invalidModel->mauticSyncStatus()->errorCode === $code, 'Invalid input was not rejected locally');
+            }
+            $fake->assertSentCount(2);
+            foreach ([ (string) \Illuminate\Support\Str::uuid(), '01ARZ3NDEKTSV4RRFFQ69G5FB0' ] as $key) {
+                $attributes = [ 'id' => $key, 'given' => 'Fixture', 'enabled' => true, 'quantity' => 0 ];
+                $previous = $stringModel->newInstance($attributes + [ 'generation' => 'old' ]);
+                $fake = $manager->fake([ 'POST contacts/new' => $manager->response('', 503) ]);
+                $previous->save();
+                check($previous->mauticSyncStatus()->state === \CostaMateus\Mautic\Eloquent\ContactSyncState::Indeterminate,
+                    'The first string-key incarnation did not become indeterminate');
+                $db->table('sync_string_fixtures')->where('id', $key)->delete();
+                $replacement = $stringModel->newInstance($attributes + [ 'generation' => 'new' ]);
+                $replacement->save();
+                $fake->assertSentCount(1);
+                check($replacement->mauticSyncStatus()->errorCode === 'unresolved_incarnation',
+                    'A replacement string-key record bypassed the unresolved incarnation');
+            }
+            $fake = $manager->fake();
+            try {
+                $fixture->fresh()->update([ 'given' => 'hook-error-fixture' ]);
+                throw new RuntimeException('A consumer hook failure did not surface');
+            } catch (\CostaMateus\Mautic\Exceptions\ContactSyncException $failure) {
+                check($failure->errorCode === 'local_sync_failure' && $failure->getPrevious() === null
+                    && !str_contains($failure->getMessage(), 'synthetic-secret-from-consumer-hook'),
+                    'An Eloquent mapping hook exposed its raw diagnostic');
+            }
+            $fixture->newQuery()->whereKey($fixture->getKey())->update([ 'given' => 'bulk-update-fixture' ]);
+            $fixture->fresh()->updateQuietly([ 'given' => 'quiet-update-fixture' ]);
+            $db->table('sync_fixtures')->where('id', $fixture->getKey())->update([ 'given' => 'query-builder-fixture' ]);
+            $db->update('UPDATE sync_fixtures SET given = ? WHERE id = ?', [ 'raw-sql-fixture', $fixture->getKey() ]);
+            $fake->assertNothingSent();
+
+            foreach ([ 400, 401, 403, 404, 422, 429, 500 ] as $failureStatus) {
+                $remoteFailure = $fixture->newInstance([
+                    'incarnation' => 'ambiguous-http-'.$failureStatus, 'given' => 'Synthetic', 'private' => 'fixture',
+                ]);
+                $fake = $manager->fake([
+                    'POST contacts/new' => $manager->response('synthetic-remote-diagnostic', $failureStatus),
+                ]);
+                $remoteFailure->save();
+                $outcome = $remoteFailure->mauticSyncStatus();
+                check($outcome->state === \CostaMateus\Mautic\Eloquent\ContactSyncState::Indeterminate
+                    && $outcome->httpStatus === $failureStatus
+                    && !str_contains(print_r($outcome, true), 'synthetic-remote-diagnostic'),
+                    'An HTTP status without proof of non-delivery was unsafe or leaked its response');
+                $service->execute('sqlite', $outcome->id);
+                try {
+                    $service->retry('sqlite', $outcome->id);
+                    throw new RuntimeException('Manual retry accepted an indeterminate write');
+                } catch (\CostaMateus\Mautic\Exceptions\ContactSyncException $failure) {
+                    check($failure->errorCode === 'retry_unavailable', 'Manual retry used an unexpected error code');
+                }
+                $fake->assertSentCount(1);
+            }
+            $onboard = $fixture->newInstance([ 'incarnation' => 'manual-link', 'given' => 'Manual fixture', 'private' => 'fixture' ]);
+            $onboard->saveQuietly();
+            $fake = $manager->fake([
+                'GET contacts/801' => $manager->jsonResponse([ 'contact' => [ 'id' => 802 ] ]),
+                'GET contacts/802' => $manager->jsonResponse([ 'contact' => [ 'id' => 802 ] ]),
+            ]);
+            try {
+                $onboard->linkMauticContact(801);
+                throw new RuntimeException('Manual onboarding bound a mismatched contact');
+            } catch (\CostaMateus\Mautic\Exceptions\ContactSyncException $failure) {
+                check($failure->errorCode === 'remote_identity_unconfirmed' && $onboard->mauticSyncStatus() === null,
+                    'A rejected GET persisted a new link or returned the wrong diagnostic');
+            }
+            $onboard->linkMauticContact(802);
+            $confirmed = $onboard->mauticSyncStatus();
+            check($confirmed->state === \CostaMateus\Mautic\Eloquent\ContactSyncState::Synchronized
+                && (int) $db->table('mautic_contact_syncs')->where('id', $confirmed->id)->value('remote_id') === 802,
+                'A verified contact did not become the established link');
+            try {
+                $onboard->linkMauticContact(803, $confirmed->stateVersion);
+                throw new RuntimeException('Manual onboarding replaced an established link');
+            } catch (\CostaMateus\Mautic\Exceptions\ContactSyncException $failure) {
+                check($failure->errorCode === 'remote_identity_conflict', 'A replacement reported the wrong error');
+            }
+            $fake->assertSentCount(2);
+            $fake->assertSent(static fn ($request) => $request->method() === 'GET' && $request->connection() === 'sync-fixture');
+            check($onboard->mauticSyncStatus()->stateVersion === $confirmed->stateVersion, 'A rejected replacement changed the link');
+
+            $manager->restore();
+            $config->set('mautic.connections.sync-fixture.baseUrl', 'http://'.$address.'/sync-gateway');
+            foreach ([ 901, 902, 903 ] as $remoteId) {
+                $gateway = $fixture->newInstance([ 'incarnation' => 'gateway-'.$remoteId, 'given' => 'Initial fixture', 'private' => 'fixture' ]);
+                $gateway->saveQuietly();
+                $gateway->linkMauticContact($remoteId);
+                if ($remoteId === 902) {
+                    $gateway->forceDelete();
+                } else {
+                    $gateway->update([ 'given' => 'Updated fixture' ]);
+                }
+                $outcome = $gateway->mauticSyncStatus();
+                check($outcome->state === \CostaMateus\Mautic\Eloquent\ContactSyncState::Indeterminate
+                    && $outcome->httpStatus === ($remoteId === 903 ? 200 : 404)
+                    && (int) $db->table('mautic_contact_syncs')->where('id', $outcome->id)->value('remote_id') === $remoteId
+                    && !str_contains(print_r($outcome, true), 'synthetic-gateway-diagnostic'),
+                    'A physical gateway error changed the established ID or leaked the response');
+                $service->execute('sqlite', $outcome->id);
+                check($gateway->mauticSyncStatus()->stateVersion === $outcome->stateVersion, 'A requeued gateway failure changed state');
+                if ($remoteId === 901) {
+                    $db->unprepared("CREATE TRIGGER sync_fixture_fail_reconcile BEFORE UPDATE ON mautic_contact_syncs
+                        WHEN OLD.incarnation = 'gateway-901' AND NEW.state = 'pending'
+                        BEGIN SELECT RAISE(ABORT, 'synthetic-reconciliation-diagnostic'); END");
+                    try {
+                        $service->confirmRemoteContact('sqlite', $outcome->id, $remoteId, $outcome->stateVersion);
+                        throw new RuntimeException('Reconciliation ignored the persistence failure');
+                    } catch (\CostaMateus\Mautic\Exceptions\ContactSyncException $failure) {
+                        check($failure->errorCode === 'persistence_failure' && $failure->getPrevious() === null
+                            && !str_contains($failure->getMessage(), 'synthetic-reconciliation-diagnostic')
+                            && $gateway->mauticSyncStatus()->stateVersion === $outcome->stateVersion,
+                            'Failed reconciliation changed the link or exposed database details');
+                    } finally {
+                        $db->unprepared('DROP TRIGGER sync_fixture_fail_reconcile');
+                    }
+                    $service->confirmRemoteContact('sqlite', $outcome->id, $remoteId, $outcome->stateVersion);
+                    check($gateway->mauticSyncStatus()->state === \CostaMateus\Mautic\Eloquent\ContactSyncState::Pending,
+                        'An explicit fixture confirmation did not resolve the link');
+                }
+            }
+            $config->set('mautic.connections.sync-fixture.baseUrl', 'https://synthetic.invalid');
+
+            $fake = $manager->fake([
+                'POST contacts/new' => $manager->jsonResponse([ 'contact' => [ 'id' => 904 ] ], 201),
+            ]);
+            $retryable = $fixture->newInstance([ 'incarnation' => 'before-dispatch', 'given' => 'Before dispatch', 'private' => 'fixture' ]);
+            $versionKey = 'mautic.connections.sync-fixture.version';
+            $config->set($versionKey, 'invalid-fixture-authentication');
+            try {
+                $retryable->save();
+                $retryState = $retryable->mauticSyncStatus();
+                check($retryState->state === \CostaMateus\Mautic\Eloquent\ContactSyncState::RetryableFailure,
+                    'An authorization configuration failure before dispatch was not retryable');
+                $service->execute('sqlite', $retryState->id);
+                $fake->assertNothingSent();
+            } finally {
+                $config->set($versionKey, 'BasicAuth');
+            }
+            $service->retry('sqlite', $retryState->id);
+            $recovered = $retryable->mauticSyncStatus();
+            check($recovered->state === \CostaMateus\Mautic\Eloquent\ContactSyncState::Synchronized
+                && $recovered->stateVersion > $retryState->stateVersion, 'Explicit retry after correcting authentication did not converge');
+            (new \CostaMateus\Mautic\Eloquent\ContactSyncJob('sqlite', $retryState->id))->handle($service);
+            $fake->assertSentCount(1);
+            check($retryable->mauticSyncStatus()->stateVersion === $recovered->stateVersion, 'A delayed job rewrote the recovered revision');
+
+            $fake = $manager->fake();
+            foreach ([
+                'mautic.sync.job_timeout' => 59,
+                'mautic.sync.lock_ttl' => 179,
+                'queue.connections.sync' => [ 'driver' => 'database', 'retry_after' => 89 ],
+            ] as $path => $setting) {
+                $savedSetting = $config->get($path);
+                $config->set($path, $setting);
+                try {
+                    $onboard->requestMauticSync();
+                    throw new RuntimeException('Unsafe queue budget was accepted');
+                } catch (\CostaMateus\Mautic\Exceptions\ContactSyncException $failure) {
+                    check($failure->errorCode === 'invalid_queue_budget'
+                        && $onboard->mauticSyncStatus()->stateVersion === $confirmed->stateVersion,
+                        'An invalid queue budget changed the link or returned the wrong diagnostic');
+                } finally {
+                    $config->set($path, $savedSetting);
+                }
+            }
+            $fake->assertNothingSent();
+
+            $cachePackageFailure = false;
+            $app[ 'cache' ]->extend('sync-diagnostic-fixture', function () use (&$cachePackageFailure) {
+                if ($cachePackageFailure) {
+                    throw new \CostaMateus\Mautic\Exceptions\ContactSyncException('synthetic-cache-credential-fixture');
+                }
+                throw new RuntimeException('synthetic-cache-credential-fixture');
+            });
+            $savedLockStore = $config->get('mautic.sync.lock_store');
+            $config->set('mautic.sync.lock_store', 'sync-diagnostic-fixture');
+            $config->set('cache.stores.sync-diagnostic-fixture', [ 'driver' => 'sync-diagnostic-fixture' ]);
+            try {
+                $job = new \CostaMateus\Mautic\Eloquent\ContactSyncJob('sqlite', $confirmed->id);
+                foreach ([ false, true ] as $cachePackageFailure) {
+                    foreach ([ fn () => $job->handle($service), fn () => $service->retry('sqlite', $confirmed->id) ] as $operation) {
+                        try {
+                            $operation();
+                            throw new RuntimeException('An unavailable lock store was not rejected');
+                        } catch (\CostaMateus\Mautic\Exceptions\ContactSyncException $failure) {
+                            check($failure->errorCode === 'local_sync_failure' && $failure->getPrevious() === null
+                                && !str_contains((string) $failure, 'synthetic-cache-credential-fixture'),
+                                'A failed lock-store resolution exposed the original exception');
+                        }
+                    }
+                }
+                $fake->assertNothingSent();
+            } finally {
+                $config->set('mautic.sync.lock_store', $savedLockStore);
+                $config->offsetUnset('cache.stores.sync-diagnostic-fixture');
+            }
+
+            foreach ([ $manager->failedTimeout(), $manager->failedConnection() ] as $index => $response) {
+                $transportFailure = $fixture->newInstance([
+                    'incarnation' => 'transport-failure-'.$index, 'given' => 'Synthetic', 'private' => 'fixture',
+                ]);
+                $fake = $manager->fake([ 'POST contacts/new' => $response ]);
+                $transportFailure->save();
+                $outcome = $transportFailure->mauticSyncStatus();
+                check($outcome->state === \CostaMateus\Mautic\Eloquent\ContactSyncState::Indeterminate && $outcome->httpStatus === null,
+                    'A transport failure after dispatch did not block replay');
+                $service->execute('sqlite', $outcome->id);
+                $fake->assertSentCount(1);
+            }
+
+            $config->set('mautic.sync.models', []);
+            try {
+                $fixture->mauticSyncStatus();
+                throw new RuntimeException('An unregistered alias was resolved');
+            } catch (\CostaMateus\Mautic\Exceptions\ContactSyncException $failure) {
+                check($failure->errorCode === 'unauthorized_model', 'Alias rejection used an unexpected error code');
+            }
+        } finally {
+            if ($db->transactionLevel() !== 0) {
+                $db->rollBack(0);
+            }
+            if ($other->transactionLevel() !== 0) {
+                $other->rollBack(0);
+            }
+            $app[ 'db' ]->purge('sync_other');
+            $manager->restore();
+            $schema->dropIfExists('sync_string_fixtures');
+            $schema->dropIfExists('sync_fixtures');
+            $migration->down();
+            $config->set('mautic.sync', $old);
+        }
+    };
+
     $tests[ 'observability catalog exposes only explicitly approved connection aliases' ] = static function () use ($app): void {
         $config = $app[ 'config' ];
         $original = $config->get('mautic');
@@ -1958,7 +2595,7 @@ try {
             $manager->requestOn('basic', 'GET', 'contacts/private');
             check(count($observer->events) === 4
                 && $observer->events[ 3 ]->source === \CostaMateus\Mautic\Observability\Enums\Source::Simulated
-                && $transport->calls === 2, 'Fake observation called the real transport or lost its source'); 
+                && $transport->calls === 2, 'Fake observation called the real transport or lost its source');
             $observer->events = [];
             $manager->fake([ 'GET contacts/123' => $manager->jsonResponse([ 'invalid' => true ]) ]);
             try {
