@@ -19,37 +19,37 @@ jobs:
       fail-fast: false
       matrix:
         php: ['8.2', '8.3', '8.4', '8.5']
-        laravel: ['^12.0', '^13.0']
+        laravel: ['12.*', '13.*']
         experimental: [false]
         profile: [Linux Compatibility]
         exclude:
           - php: '8.2'
-            laravel: '^13.0'
+            laravel: '13.*'
         include:
           # Laravel's published support table currently ends at PHP 8.5.
           - php: '8.6'
-            laravel: '^12.0'
+            laravel: '12.*'
             experimental: true
           - php: '8.6'
-            laravel: '^13.0'
+            laravel: '13.*'
             experimental: true
           - php: '8.2'
-            laravel: '^12.0'
+            laravel: '12.*'
             experimental: false
             os: windows-latest
             profile: Windows Compatibility
           - php: '8.5'
-            laravel: '^13.0'
+            laravel: '13.*'
             experimental: false
             os: windows-latest
             profile: Windows Compatibility
           - php: '8.2'
-            laravel: '^12.0'
+            laravel: '12.*'
             experimental: false
             profile: Lowest Dependencies
             resolution: --prefer-lowest --prefer-stable
           - php: '8.3'
-            laravel: '^13.0'
+            laravel: '13.*'
             experimental: false
             profile: Lowest Dependencies
             resolution: --prefer-lowest --prefer-stable
