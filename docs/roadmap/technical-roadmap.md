@@ -35,9 +35,8 @@ The [quality workflow](../testing.md) retains the Linux matrix and adds represen
 
 ## 5. Incoming events and operations
 
-- **Webhooks and events.** Add opt-in delivery handling scoped to a connection. Verify the signature on the raw request, bound payload sizes, and test duplicate, batched, and partially failed deliveries. Dispatch Laravel events for validated payloads. [Mautic webhooks](https://devdocs.mautic.org/en/5.x/webhooks/getting_started.html)
-- **Token cache and diagnostics.** Offer configurable cache storage, expiration, and cross-worker coordination. Keep credentials and contact data out of default logs.
-- **Bidirectional synchronization.** Evaluate record identity, field ownership, conflict resolution, and loop prevention before committing to a supported workflow.
+- **Webhooks and token caching.** The [opt-in receiver and shared Client Credentials cache](../webhooks.md) are implemented locally, pending release review.
+- **Bidirectional synchronization.** A future implementation needs a durable mapping from local identity and incarnation to remote instance and contact ID. Assign one writer per field and require an explicit conflict policy for overlaps. Treat webhook delivery as a change signal; establish ordering using authoritative source revisions or reconciliation reads. Track origin and applied revisions to suppress loops. The current outbound sync and webhook receiver can operate independently while these requirements are evaluated.
 
 ## 6. Upgrade and release
 
